@@ -44,7 +44,7 @@ dependencies = [
     "aiofiles",
     "cryptography>=46.0.5",
     "requests",
-    "google-auth",
+    "google-auth>=2.63.1",
     "protobuf",
     "google-cloud-alloydb",
     "google-api-core",

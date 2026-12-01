@@ -113,16 +113,10 @@ def test_Connector_init_default_credentials_scopes() -> None:
     """
     with patch(
         "google.cloud.alloydbconnector.connector.default",
-        side_effect=lambda scopes: (
-            FakeCredentialsRequiresScopes().with_scopes(scopes),
-            "test-project",
-        ),
+        return_value=(FakeCredentialsRequiresScopes(), "test-project"),
     ) as mock_default:
         connector = Connector()
-        assert mock_default.call_args_list == [
-            call(scopes=["https://www.googleapis.com/auth/cloud-platform"]),
-            call(scopes=["https://www.googleapis.com/auth/alloydb.login"]),
-        ]
+        assert mock_default.call_args_list == [call()]
         assert connector._credentials._scopes == [
             "https://www.googleapis.com/auth/cloud-platform"
         ]

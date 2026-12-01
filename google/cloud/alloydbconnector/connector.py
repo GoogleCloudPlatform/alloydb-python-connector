@@ -37,6 +37,9 @@ from google.auth.credentials import with_scopes_if_required
 from google.auth.transport import requests
 import google.cloud.alloydb_connectors_v1.proto.resources_pb2 as connectorspb
 from google.cloud.alloydbconnector.client import AlloyDBClient
+from google.cloud.alloydbconnector.credentials_utils import _DEFAULT_UNIVERSE_DOMAIN
+from google.cloud.alloydbconnector.credentials_utils import validate_credentials
+from google.cloud.alloydbconnector.credentials_utils import validate_universe_domain
 from google.cloud.alloydbconnector.enums import IPTypes
 from google.cloud.alloydbconnector.enums import RefreshStrategy
 from google.cloud.alloydbconnector.exceptions import ClosedConnectorError
@@ -101,7 +104,6 @@ SERVER_PROXY_PORT = 5433
 # the maximum amount of time to wait before aborting a metadata exchange
 IO_TIMEOUT = 30
 
-_DEFAULT_UNIVERSE_DOMAIN = "googleapis.com"
 _DEFAULT_ALLOYDB_API_ENDPOINT = "alloydb.googleapis.com"
 _ALLOYDB_HOST_TEMPLATE = "alloydb.{universe_domain}"
 
@@ -166,10 +168,6 @@ class Connector(_TelemetryMixin):
         static_conn_info: Optional[io.TextIOBase] = None,
         universe_domain: Optional[str] = None,
     ) -> None:
-        # create event loop and start it in background thread
-        self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
-        self._thread = Thread(target=self._loop.run_forever, daemon=True)
-        self._thread.start()
         self._cache: dict[str, CacheTypes] = {}
         # initialize default params
         self._quota_project = quota_project
@@ -184,6 +182,7 @@ class Connector(_TelemetryMixin):
         self._refresh_strategy = refresh_strategy
         self._user_agent = user_agent
         self._universe_domain: Optional[str] = universe_domain
+        validate_universe_domain(self.universe_domain)
         # construct service endpoint for AlloyDB API calls
         # if user has not overridden the endpoint, build it from universe domain
         if alloydb_api_endpoint == _DEFAULT_ALLOYDB_API_ENDPOINT:
@@ -193,42 +192,47 @@ class Connector(_TelemetryMixin):
         else:
             # user explicitly provided a custom endpoint, use it as-is
             self._alloydb_api_endpoint = strip_http_prefix(alloydb_api_endpoint)
-        # initialize credentials for authenticating with AlloyDB Admin API
-        scopes = ["https://www.googleapis.com/auth/cloud-platform"]
-        if credentials:
-            self._credentials = with_scopes_if_required(credentials, scopes=scopes)
-        # otherwise use application default credentials
-        else:
-            self._credentials, _ = default(scopes=scopes)
-
-        # validate that the universe domain of the credentials matches the
-        # universe domain of the service endpoint
-        if self._credentials.universe_domain != self.universe_domain:
-            raise ValueError(
-                f"The configured universe domain ({self.universe_domain}) does "
-                "not match the universe domain found in the credentials "
-                f"({self._credentials.universe_domain}). If you haven't "
-                "configured the universe domain explicitly, `googleapis.com` "
-                "is the default."
-            )
+        # Resolve credentials without scoping first so google.auth.default()
+        # does not trigger external_account.Credentials.get_project_id()
+        # before universe_domain and endpoint-host validation.
+        raw_credentials = credentials if credentials else default()[0]
+        validated_credentials = validate_credentials(
+            raw_credentials, self.universe_domain
+        )
+        self._credentials = with_scopes_if_required(
+            validated_credentials,
+            scopes=["https://www.googleapis.com/auth/cloud-platform"],
+        )
 
         # initialize credentials for authenticating with the DB
         if db_credentials:
-            self._db_credentials = db_credentials
+            self._db_credentials = validate_credentials(
+                db_credentials,
+                self.universe_domain,
+                is_db_credentials=True,
+            )
         # otherwise use the same credentials as the one for authenticating with
         # AlloyDB Admin API
         else:
-            scopes = ["https://www.googleapis.com/auth/alloydb.login"]
+            login_scopes = ["https://www.googleapis.com/auth/alloydb.login"]
             if credentials:
-                # caller handed us an object, so there is no ADC to re-resolve
+                # caller handed us an object, so force downscoping if Scoped
                 self._db_credentials = (
-                    credentials.with_scopes(scopes=scopes)
-                    if isinstance(credentials, Scoped)
-                    else credentials
+                    validated_credentials.with_scopes(scopes=login_scopes)
+                    if isinstance(validated_credentials, Scoped)
+                    else validated_credentials
                 )
             else:
-                # let google-auth resolve ADC at the narrower scope
-                self._db_credentials, _ = default(scopes=scopes)
+                # validated_credentials from default() is unscoped, so scope
+                # directly without invoking google.auth.default() again
+                self._db_credentials = with_scopes_if_required(
+                    validated_credentials, scopes=login_scopes
+                )
+        # create event loop and start it in background thread after config and
+        # credential validation succeed so failed __init__ calls do not leak a thread
+        self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
+        self._thread = Thread(target=self._loop.run_forever, daemon=True)
+        self._thread.start()
         self._keys = asyncio.wrap_future(
             asyncio.run_coroutine_threadsafe(generate_keys(), self._loop),
             loop=self._loop,
