@@ -1077,3 +1077,40 @@ class TestTelemetryStartsAtTheFirstDial:
         assert not client_cls.called
         assert isinstance(provider, NullTelemetryProvider)
         assert mixin._client_uid
+
+    def test_non_default_universe_disables_telemetry(self, monkeypatch) -> None:
+        """Built-in metrics are only supported in the default universe (GDU)."""
+        monkeypatch.delitem(sys.modules, "google.cloud.monitoring_v3", raising=False)
+        mixin = self._Mixin()
+        mixin._init_telemetry(True, None, universe_domain="my-universe.cloud")
+        assert mixin._enable_builtin_telemetry is False
+        assert "google.cloud.monitoring_v3" not in sys.modules
+
+        with patch("google.cloud.monitoring_v3.MetricServiceClient") as client_cls:
+            provider = mixin._get_telemetry_provider("proj")
+
+        assert not client_cls.called
+        assert isinstance(provider, NullTelemetryProvider)
+
+    @pytest.mark.parametrize("env_ud", ["sovereign-cloud.de", ""])
+    def test_default_universe_pins_monitoring_client_universe_domain(
+        self, env_ud: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """MetricServiceClient must receive universe_domain='googleapis.com'
+        explicitly so it ignores GOOGLE_CLOUD_UNIVERSE_DOMAIN.
+        """
+        monkeypatch.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", env_ud)
+        mixin = self._Mixin()
+        mixin._init_telemetry(True, None, universe_domain="googleapis.com")
+        with (
+            patch("google.cloud.monitoring_v3.MetricServiceClient") as client_cls,
+            patch(
+                "google.cloud.alloydbconnector.telemetry.new_telemetry_provider",
+                return_value=NullTelemetryProvider(),
+            ),
+        ):
+            mixin._get_telemetry_provider("proj")
+
+        client_cls.assert_called_once()
+        client_options = client_cls.call_args.kwargs["client_options"]
+        assert client_options.universe_domain == "googleapis.com"

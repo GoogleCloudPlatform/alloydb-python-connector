@@ -273,3 +273,28 @@ async def test_AlloyDBClient_use_metadata(
         "www.test-endpoint.com", "my-quota-project", credentials, driver=driver
     )
     assert client._use_metadata == expected
+
+
+@pytest.mark.parametrize("driver", ["pg8000", "psycopg", "asyncpg"])
+@pytest.mark.parametrize("env_ud", [None, "", "other-universe.cloud"])
+@pytest.mark.parametrize("universe_domain", ["googleapis.com", "my-universe.cloud"])
+async def test_AlloyDBClient_init_universe_domain(
+    driver: str,
+    env_ud: Optional[str],
+    universe_domain: str,
+    credentials: FakeCredentials,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that AlloyDBClient passes universe_domain to ClientOptions so it
+    takes precedence over GOOGLE_CLOUD_UNIVERSE_DOMAIN (including empty string).
+    """
+    if env_ud is not None:
+        monkeypatch.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", env_ud)
+    client = AlloyDBClient(
+        f"alloydb.{universe_domain}",
+        "my-quota-project",
+        credentials,
+        driver=driver,
+        universe_domain=universe_domain,
+    )
+    assert client._client.universe_domain == universe_domain

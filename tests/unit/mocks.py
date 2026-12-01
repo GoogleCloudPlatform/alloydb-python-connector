@@ -129,6 +129,7 @@ class FakeCredentialsRequiresScopes(Scoped):
         """
         f = FakeCredentialsRequiresScopes()
         f._scopes = scopes
+        f._universe_domain = self._universe_domain
         return f
 
 

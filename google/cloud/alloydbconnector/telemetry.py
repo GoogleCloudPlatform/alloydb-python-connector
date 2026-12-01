@@ -85,6 +85,8 @@ from typing import Union
 import uuid
 import warnings
 
+from google.cloud.alloydbconnector.utils import _DEFAULT_UNIVERSE_DOMAIN
+
 logger = logging.getLogger(__name__)
 
 _PYTHON_CONNECTOR = "python"
@@ -858,15 +860,23 @@ class _TelemetryMixin:
     Subclasses must call ``_init_telemetry`` from ``__init__``.
     """
 
-    def _init_telemetry(self, enabled: bool, credentials: Any) -> None:
-        self._enable_builtin_telemetry = enabled
+    def _init_telemetry(
+        self,
+        enabled: bool,
+        credentials: Any,
+        universe_domain: str = _DEFAULT_UNIVERSE_DOMAIN,
+    ) -> None:
+        # Built-in metrics are only supported in the default universe (GDU).
+        self._enable_builtin_telemetry = (
+            enabled and universe_domain == _DEFAULT_UNIVERSE_DOMAIN
+        )
         self._telemetry_credentials = credentials
         self._client_uid = ""
         self._telemetry_started = False
         self._metric_recorders: dict[str, MetricRecorderType] = {}
         self._telemetry_providers: dict[str, TelemetryProviderType] = {}
         self._monitoring_client: Any = None
-        if not enabled:
+        if not self._enable_builtin_telemetry:
             return
         # Import here to keep it off the first dial. An import opens no
         # channel and starts no thread, so it is safe ahead of a fork.
@@ -888,10 +898,17 @@ class _TelemetryMixin:
         if not self._enable_builtin_telemetry:
             return
         try:
+            from google.api_core.client_options import ClientOptions
             from google.cloud.monitoring_v3 import MetricServiceClient
 
+            # Set the universe domain explicitly so that an explicit
+            # universe_domain="googleapis.com" takes precedence over the
+            # GOOGLE_CLOUD_UNIVERSE_DOMAIN environment variable.
             self._monitoring_client = MetricServiceClient(
-                credentials=self._telemetry_credentials
+                credentials=self._telemetry_credentials,
+                client_options=ClientOptions(
+                    universe_domain=_DEFAULT_UNIVERSE_DOMAIN,
+                ),
             )
         except Exception as e:
             logger.debug(f"Built-in metrics exporter failed to initialize: {e}")
