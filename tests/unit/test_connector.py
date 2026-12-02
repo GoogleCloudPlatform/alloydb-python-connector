@@ -19,6 +19,8 @@ import struct
 from threading import Event
 from threading import Thread
 import time
+import tracemalloc
+from typing import Optional
 from typing import Union
 
 from mock import MagicMock
@@ -32,9 +34,12 @@ import pytest
 
 from google.api_core.exceptions import RetryError
 from google.api_core.retry.retry_unary import Retry
+import google.cloud.alloydb_connectors_v1.proto.resources_pb2 as connectorspb
 from google.cloud.alloydbconnector import Connector
 from google.cloud.alloydbconnector import IPTypes
 from google.cloud.alloydbconnector.client import AlloyDBClient
+from google.cloud.alloydbconnector.connector import _MDX_RECV_CHUNK_SIZE
+from google.cloud.alloydbconnector.connector import MAX_MDX_RESPONSE_BYTES
 from google.cloud.alloydbconnector.connector import _dial_phase
 from google.cloud.alloydbconnector.connector import _tag_dial_phase
 from google.cloud.alloydbconnector.exceptions import ClosedConnectorError
@@ -995,3 +1000,223 @@ def test_metric_recorder_accepts_any_static_conn_info_key(
     with Connector(credentials) as connector:
         mr = connector._metric_recorder("my-instance")
     assert isinstance(mr, NullMetricRecorder)
+
+
+class _FakeMdxSocket:
+    """In-memory socket double that yields scripted chunks and records recv sizes."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+        self.recv_sizes: list[int] = []
+        self.sent = bytearray()
+        self.timeouts: list[Optional[float]] = []
+        self.blocking: Optional[bool] = None
+        self.closed = False
+
+    def settimeout(self, timeout: Optional[float]) -> None:
+        self.timeouts.append(timeout)
+
+    def setblocking(self, flag: bool) -> None:
+        self.blocking = flag
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.extend(data)
+
+    def recv(self, bufsize: int) -> bytes:
+        self.recv_sizes.append(bufsize)
+        if not self._chunks:
+            return b""
+        chunk = self._chunks[0]
+        if len(chunk) <= bufsize:
+            self._chunks.pop(0)
+            return chunk
+        self._chunks[0] = chunk[bufsize:]
+        return chunk[:bufsize]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    "oversized_len",
+    [
+        MAX_MDX_RESPONSE_BYTES + 1,
+        0xFFFFFFFF,
+    ],
+)
+def test_metadata_exchange_rejects_oversized_response_length(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+    oversized_len: int,
+) -> None:
+    """A response length above MAX_MDX_RESPONSE_BYTES is rejected before any
+    payload recv() call is made."""
+    sock = _FakeMdxSocket([struct.pack(">I", oversized_len)])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            ValueError,
+            match=(
+                f"Metadata exchange response length {oversized_len} exceeds "
+                f"maximum allowed size of {MAX_MDX_RESPONSE_BYTES} bytes."
+            ),
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+    # Only the 4-byte length header was read; no payload recv was attempted.
+    assert sock.recv_sizes == [4]
+
+
+def test_metadata_exchange_rejects_zero_response_length(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """A zero-length response header is rejected before reading any payload."""
+    sock = _FakeMdxSocket([struct.pack(">I", 0)])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            ValueError,
+            match="Metadata exchange response length must be greater than 0.",
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+    assert sock.recv_sizes == [4]
+
+
+def test_metadata_exchange_oversized_header_does_not_allocate_and_closes_socket(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """Sending a 0xFFFFFFFF length header over a real socket must fail fast
+    without allocating a 4 GiB receive buffer, close the socket, and tag the
+    error as a metadata-exchange failure."""
+    client_sock, peer_sock = socket.socketpair()
+
+    def malicious_peer() -> None:
+        try:
+            peer_sock.settimeout(5)
+            peer_sock.recv(4096)
+            peer_sock.sendall(b"\xff\xff\xff\xff")
+        finally:
+            peer_sock.close()
+
+    peer_thread = Thread(target=malicious_peer, daemon=True)
+    peer_thread.start()
+    ctx = MagicMock()
+    ctx.wrap_socket.return_value = client_sock
+
+    tracemalloc.start()
+    try:
+        with Connector(credentials) as connector:
+            connector._client = fake_client
+            with patch("socket.create_connection", return_value=MagicMock()):
+                with pytest.raises(
+                    ValueError,
+                    match="exceeds maximum allowed size",
+                ) as exc_info:
+                    connector.metadata_exchange(INSTANCE_URI, "127.0.0.1", ctx, False)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        peer_thread.join(timeout=5)
+        client_sock.close()
+
+    assert peak_bytes < 1024 * 1024
+    assert _dial_phase(exc_info.value, default="") == DIAL_MDX_ERROR
+    assert client_sock.fileno() == -1
+
+
+def test_metadata_exchange_exact_max_response_size_reads_in_bounded_chunks(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """A valid response of exactly MAX_MDX_RESPONSE_BYTES succeeds, reads in
+    chunks bounded by _MDX_RECV_CHUNK_SIZE, restores blocking mode, and leaves
+    subsequent database protocol bytes untouched."""
+    # response_code=OK takes 2 bytes; field 2 tag + 2-byte varint length take 3 bytes.
+    payload = connectorspb.MetadataExchangeResponse(
+        response_code=connectorspb.MetadataExchangeResponse.OK,
+        error="a" * (MAX_MDX_RESPONSE_BYTES - 5),
+    ).SerializeToString()
+    assert len(payload) == MAX_MDX_RESPONSE_BYTES
+
+    trailing = b"postgres-startup-bytes"
+    sock = _FakeMdxSocket([struct.pack(">I", len(payload)) + payload + trailing])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        returned = connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+
+    assert returned is sock
+    assert sock.blocking is True
+    assert sock.recv_sizes[0] == 4
+    assert len(sock.recv_sizes) > 2
+    assert all(size <= _MDX_RECV_CHUNK_SIZE for size in sock.recv_sizes[1:])
+    assert sock.recv(len(trailing)) == trailing
+
+
+def test_metadata_exchange_handles_fragmented_short_reads(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """Both the 4-byte length header and payload reassemble properly when
+    arriving as single-byte reads."""
+    payload = connectorspb.MetadataExchangeResponse(
+        response_code=connectorspb.MetadataExchangeResponse.OK
+    ).SerializeToString()
+    frame = struct.pack(">I", len(payload)) + payload
+    sock = _FakeMdxSocket([bytes([b]) for b in frame])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        returned = connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+    assert returned is sock
+    assert sock.blocking is True
+
+
+def test_metadata_exchange_eof_while_reading_length(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """Premature EOF during the 4-byte length header raises RuntimeError."""
+    sock = _FakeMdxSocket([b"\x00\x00"])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            RuntimeError,
+            match="Connection closed while getting metadata exchange length!",
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+
+
+def test_metadata_exchange_eof_while_reading_payload(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """Premature EOF while reading the payload raises RuntimeError and never
+    requests more than _MDX_RECV_CHUNK_SIZE bytes per recv()."""
+    sock = _FakeMdxSocket([struct.pack(">I", MAX_MDX_RESPONSE_BYTES), b"partial"])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            RuntimeError,
+            match="Connection closed while performing metadata exchange!",
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+    assert all(size <= _MDX_RECV_CHUNK_SIZE for size in sock.recv_sizes[1:])
+
+
+def test_metadata_exchange_error_response(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """A non-OK MetadataExchangeResponse raises ValueError with the server error."""
+    payload = connectorspb.MetadataExchangeResponse(
+        response_code=connectorspb.MetadataExchangeResponse.ERROR,
+        error="IAM check failed",
+    ).SerializeToString()
+    sock = _FakeMdxSocket([struct.pack(">I", len(payload)) + payload])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            ValueError,
+            match="Metadata Exchange request has failed with error: IAM check failed",
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
