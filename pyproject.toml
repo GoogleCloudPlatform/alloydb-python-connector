@@ -44,7 +44,10 @@ dependencies = [
     "aiofiles",
     "cryptography>=46.0.5",
     "requests",
-    "google-auth",
+    # 2.63.3 is the earliest release containing all universe-domain fixes for
+    # external account, service account, and impersonated credentials as well
+    # as Regional Access Boundary (RAB) lookups.
+    "google-auth>=2.63.3",
     "protobuf",
     "google-cloud-alloydb",
     "google-api-core",
