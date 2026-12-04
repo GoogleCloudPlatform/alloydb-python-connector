@@ -35,6 +35,12 @@ def credentials() -> FakeCredentials:
 
 
 @pytest.fixture(autouse=True)
+def clear_universe_domain_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit tests isolated from an ambient GOOGLE_CLOUD_UNIVERSE_DOMAIN."""
+    monkeypatch.delenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def no_monitoring_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep unit tests from building a real Cloud Monitoring client.
 
