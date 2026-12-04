@@ -100,6 +100,12 @@ def _record_safely(record: Callable[..., None], *args: Any) -> None:
 SERVER_PROXY_PORT = 5433
 # the maximum amount of time to wait before aborting a metadata exchange
 IO_TIMEOUT = 30
+# the maximum allowed size in bytes of a metadata exchange response, matching
+# the Go connector's maxMessageSize
+MAX_MDX_RESPONSE_BYTES = 16 * 1024  # 16 KiB
+# the maximum number of bytes requested in a single recv() call when reading
+# a metadata exchange response
+_MDX_RECV_CHUNK_SIZE = 4 * 1024  # 4 KiB
 
 _DEFAULT_UNIVERSE_DOMAIN = "googleapis.com"
 _DEFAULT_ALLOYDB_API_ENDPOINT = "alloydb.googleapis.com"
@@ -557,20 +563,30 @@ class Connector(_TelemetryMixin):
             message_len_buffer_size -= len(chunk)
 
         (message_len,) = struct.unpack(">I", message_len_buffer)
+        if message_len == 0:
+            raise ValueError(
+                "Metadata exchange response length must be greater than 0."
+            )
+        if message_len > MAX_MDX_RESPONSE_BYTES:
+            raise ValueError(
+                f"Metadata exchange response length {message_len} exceeds "
+                f"maximum allowed size of {MAX_MDX_RESPONSE_BYTES} bytes."
+            )
 
-        # read metadata exchange message
-        buffer = b""
-        while message_len > 0:
-            chunk = sock.recv(message_len)
+        # read metadata exchange message in bounded chunks
+        chunks: list[bytes] = []
+        remaining = message_len
+        while remaining > 0:
+            chunk = sock.recv(min(remaining, _MDX_RECV_CHUNK_SIZE))
             if not chunk:
                 raise RuntimeError(
                     "Connection closed while performing metadata exchange!"
                 )
-            buffer += chunk
-            message_len -= len(chunk)
+            chunks.append(chunk)
+            remaining -= len(chunk)
 
         # parse metadata exchange response from buffer
-        resp.ParseFromString(buffer)
+        resp.ParseFromString(b"".join(chunks))
 
         # reset socket back to blocking mode
         sock.setblocking(True)
