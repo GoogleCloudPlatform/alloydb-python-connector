@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.16.0](https://github.com/GoogleCloudPlatform/alloydb-python-connector/compare/v1.15.0...v1.16.0) (2026-12-04)
+
+
+### Features
+
+* validate db_credentials universe domain and honor GOOGLE_CLOUD_UNIVERSE_DOMAIN ([#602](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/602)) ([b7648ab](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/b7648abd293f33a457c895e970686c28e7843662))
+
+
+### Bug Fixes
+
+* bound metadata exchange response size ([#603](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/603)) ([0f7f4c4](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/0f7f4c45ebf98920811fbd83a4f4257493f33ab3))
+* require google-auth&gt;=2.63.3 in pyproject.toml ([#604](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/604)) ([69482c3](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/69482c3b4c814d7e510e366c500a0ab9e173fb48))
+
+
+### Documentation
+
+* document db_credentials scoping for user credentials ([#595](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/595)) ([e490b82](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/e490b82ea6d115ff42955b00ccc010760516b8c2))
+
 ## [1.15.0](https://github.com/GoogleCloudPlatform/alloydb-python-connector/compare/v1.14.1...v1.15.0) (2026-11-10)
 
 
