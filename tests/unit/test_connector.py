@@ -1098,23 +1098,45 @@ def test_metadata_exchange_tags_tls_errors(
     assert _dial_phase(exc_info.value, default="") == DIAL_TLS_ERROR
 
 
-@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("builtin", [True, False])
 @pytest.mark.usefixtures("proxy_server")
-def test_socket_is_instrumented_only_when_telemetry_is_on(
-    credentials: FakeCredentials, fake_client: FakeAlloyDBClient, enabled: bool
+def test_socket_is_instrumented_regardless_of_builtin_telemetry(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient, builtin: bool
 ) -> None:
     """InstrumentedSocket sits between the driver and its socket for the life
-    of the connection. With telemetry off, which is the default, the driver
-    should get the socket it would have had without this feature."""
+    of the connection. The global OpenTelemetry provider still records bytes
+    and open connections when built-in telemetry is off, like AsyncConnector,
+    so the socket is instrumented either way."""
     with Connector(credentials) as connector:
-        if enabled:
-            connector._enable_builtin_telemetry = True
+        connector._enable_builtin_telemetry = builtin
         connector._client = fake_client
         with patch("google.cloud.alloydbconnector.pg8000.connect") as mock_connect:
             mock_connect.return_value = True
             connector.connect(INSTANCE_URI, "pg8000", user="u", password="p", db="d")
     (sock, *_), _ = mock_connect.call_args
-    assert isinstance(sock, InstrumentedSocket) is enabled
+    assert isinstance(sock, InstrumentedSocket)
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_socket_is_not_instrumented_when_nothing_records(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """With built-in telemetry off and no global recorder (for example the
+    OpenTelemetry API is unavailable), the driver gets the plain socket."""
+    with Connector(credentials) as connector:
+        connector._enable_builtin_telemetry = False
+        connector._client = fake_client
+        with (
+            patch(
+                "google.cloud.alloydbconnector.telemetry.new_global_metric_recorder",
+                return_value=None,
+            ),
+            patch("google.cloud.alloydbconnector.pg8000.connect") as mock_connect,
+        ):
+            mock_connect.return_value = True
+            connector.connect(INSTANCE_URI, "pg8000", user="u", password="p", db="d")
+    (sock, *_), _ = mock_connect.call_args
+    assert not isinstance(sock, InstrumentedSocket)
 
 
 def test_connect_records_cancelled_dial_against_its_phase(

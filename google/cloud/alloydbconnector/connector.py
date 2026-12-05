@@ -54,6 +54,7 @@ from google.cloud.alloydbconnector.telemetry import DIAL_TLS_ERROR
 from google.cloud.alloydbconnector.telemetry import DIAL_USER_ERROR
 from google.cloud.alloydbconnector.telemetry import REFRESH_AHEAD_TYPE
 from google.cloud.alloydbconnector.telemetry import REFRESH_LAZY_TYPE
+from google.cloud.alloydbconnector.telemetry import NullMetricRecorder
 from google.cloud.alloydbconnector.telemetry import TelemetryAttributes
 from google.cloud.alloydbconnector.telemetry import _TelemetryMixin
 from google.cloud.alloydbconnector.types import CacheTypes
@@ -418,12 +419,13 @@ class Connector(_TelemetryMixin):
             try:
                 # InstrumentedSocket stands between the driver and its socket
                 # for the life of the connection, so it is only installed when
-                # telemetry is on. A caller who opted out should not carry its
-                # makefile() and close() semantics for a metric that is never
-                # exported.
+                # something records metrics: built-in telemetry, the global
+                # OpenTelemetry provider, or both. Opting out of built-in
+                # telemetry alone must not zero out bytes and open connections
+                # on the global provider, matching AsyncConnector.
                 instrumented_sock = (
                     InstrumentedSocket(sock, mr, attrs)
-                    if self._enable_builtin_telemetry
+                    if type(mr) is not NullMetricRecorder
                     else None
                 )
                 connect_partial = partial(
