@@ -22,6 +22,7 @@ import io
 import logging
 import socket
 import struct
+from threading import Event
 from threading import Thread
 import time
 from types import TracebackType
@@ -109,6 +110,9 @@ MAX_MDX_RESPONSE_BYTES = 16 * 1024  # 16 KiB
 # the maximum number of bytes requested in a single recv() call when reading
 # a metadata exchange response
 _MDX_RECV_CHUNK_SIZE = 4 * 1024  # 4 KiB
+# the maximum amount of time in seconds to wait for the background event loop
+# thread to start (and to join it during __init__ failure cleanup)
+_LOOP_START_TIMEOUT = 10
 
 _DEFAULT_ALLOYDB_API_ENDPOINT = "alloydb.googleapis.com"
 _ALLOYDB_HOST_TEMPLATE = "alloydb.{universe_domain}"
@@ -176,10 +180,6 @@ class Connector(_TelemetryMixin):
         static_conn_info: Optional[io.TextIOBase] = None,
         universe_domain: Optional[str] = None,
     ) -> None:
-        # create event loop and start it in background thread
-        self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
-        self._thread = Thread(target=self._loop.run_forever, daemon=True)
-        self._thread.start()
         self._cache: dict[str, CacheTypes] = {}
         # initialize default params
         self._quota_project = quota_project
@@ -238,15 +238,40 @@ class Connector(_TelemetryMixin):
         _validate_universe_domain(
             self.universe_domain, self._db_credentials, "db_credentials"
         )
-        self._keys = asyncio.wrap_future(
-            asyncio.run_coroutine_threadsafe(generate_keys(), self._loop),
-            loop=self._loop,
-        )
         self._client: Optional[AlloyDBClient] = None
         self._static_conn_info = static_conn_info
         self._closed = False
         # built-in telemetry, off until a public option controls it
         self._init_telemetry(False, self._credentials, self.universe_domain)
+
+        # create event loop and start it in background thread after all
+        # validation and credential resolution succeed so a failed __init__
+        # does not leak a running thread or event loop
+        self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
+        loop_started = Event()
+        self._loop.call_soon(loop_started.set)
+        self._thread = Thread(target=self._loop.run_forever, daemon=True)
+        try:
+            self._thread.start()
+            # Wait until the loop is running before scheduling work or
+            # returning. This prevents a race where an immediate close() hangs,
+            # since close() only stops the loop if is_running() before calling
+            # thread.join() with no timeout.
+            if not loop_started.wait(timeout=_LOOP_START_TIMEOUT):
+                raise TimeoutError(
+                    "Timed out waiting for background event loop to start."
+                )
+            self._keys = asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(generate_keys(), self._loop),
+                loop=self._loop,
+            )
+        except BaseException:
+            if self._thread.is_alive():
+                self._loop.call_soon_threadsafe(self._loop.stop)
+                self._thread.join(timeout=_LOOP_START_TIMEOUT)
+            if not self._thread.is_alive():
+                self._loop.close()
+            raise
 
     @property
     def universe_domain(self) -> str:

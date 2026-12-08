@@ -16,10 +16,12 @@ import asyncio
 import socket
 import ssl
 import struct
+import threading
 from threading import Event
 from threading import Thread
 import time
 import tracemalloc
+from typing import Any
 from typing import Optional
 from typing import Union
 
@@ -34,6 +36,7 @@ import pytest
 
 from google.api_core.exceptions import RetryError
 from google.api_core.retry.retry_unary import Retry
+from google.auth.exceptions import DefaultCredentialsError
 import google.cloud.alloydb_connectors_v1.proto.resources_pb2 as connectorspb
 from google.cloud.alloydbconnector import Connector
 from google.cloud.alloydbconnector import IPTypes
@@ -148,6 +151,209 @@ def test_Connector_init_bad_ip_type(credentials: FakeCredentials) -> None:
         exc_info.value.args[0]
         == f"Incorrect value for ip_type, got '{bad_ip_type}'. Want one of: 'PUBLIC', 'PRIVATE', 'PSC'."
     )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"ip_type": "BAD-IP-TYPE"},
+        {"refresh_strategy": "BAD-STRATEGY"},
+        {"universe_domain": "does-not-match.example"},
+    ],
+)
+def test_Connector_init_value_error_does_not_leak_thread(
+    credentials: FakeCredentials, kwargs: dict[str, Any]
+) -> None:
+    """Test that a Connector.__init__ raising ValueError leaves no new threads
+    running and creates no event loop."""
+    threads_before = set(threading.enumerate())
+    with patch(
+        "google.cloud.alloydbconnector.connector.asyncio.new_event_loop",
+        wraps=asyncio.new_event_loop,
+    ) as mock_new_loop:
+        with pytest.raises(ValueError):
+            Connector(credentials=credentials, **kwargs)
+    assert set(threading.enumerate()) - threads_before == set()
+    mock_new_loop.assert_not_called()
+
+
+def test_Connector_init_mismatched_db_credentials_does_not_leak_thread(
+    credentials: FakeCredentials,
+) -> None:
+    """Test that mismatched db_credentials universe domain leaves no new
+    threads running."""
+    db_credentials = FakeCredentials()
+    db_credentials._universe_domain = "does-not-match.example"
+    threads_before = set(threading.enumerate())
+    with pytest.raises(ValueError):
+        Connector(credentials=credentials, db_credentials=db_credentials)
+    assert set(threading.enumerate()) - threads_before == set()
+
+
+def test_Connector_init_default_credentials_error_does_not_leak_thread() -> None:
+    """Test that failing ADC lookup in Connector.__init__ leaves no new
+    threads running."""
+    threads_before = set(threading.enumerate())
+    with patch(
+        "google.cloud.alloydbconnector.connector.default",
+        side_effect=DefaultCredentialsError("no credentials"),
+    ):
+        with pytest.raises(DefaultCredentialsError):
+            Connector()
+    assert set(threading.enumerate()) - threads_before == set()
+
+
+def test_Connector_init_post_thread_start_failure_cleans_up_loop_and_thread(
+    credentials: FakeCredentials,
+) -> None:
+    """Test that a failure after the background thread starts stops and joins
+    the thread and closes the event loop."""
+    created_loops: list[asyncio.AbstractEventLoop] = []
+    real_new_event_loop = asyncio.new_event_loop
+
+    def tracking_new_event_loop() -> asyncio.AbstractEventLoop:
+        loop = real_new_event_loop()
+        created_loops.append(loop)
+        return loop
+
+    threads_before = set(threading.enumerate())
+    with (
+        patch(
+            "google.cloud.alloydbconnector.connector.asyncio.new_event_loop",
+            side_effect=tracking_new_event_loop,
+        ),
+        patch(
+            "google.cloud.alloydbconnector.connector.generate_keys",
+            new=MagicMock(side_effect=RuntimeError("keygen failed")),
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="keygen failed"):
+            Connector(credentials=credentials)
+    assert set(threading.enumerate()) - threads_before == set()
+    assert len(created_loops) == 1
+    assert created_loops[0].is_running() is False
+    assert created_loops[0].is_closed() is True
+
+
+def test_Connector_init_thread_start_failure_closes_loop(
+    credentials: FakeCredentials,
+) -> None:
+    """Test that a failure starting the background thread closes the created
+    event loop."""
+    created_loops: list[asyncio.AbstractEventLoop] = []
+    real_new_event_loop = asyncio.new_event_loop
+
+    def tracking_new_event_loop() -> asyncio.AbstractEventLoop:
+        loop = real_new_event_loop()
+        created_loops.append(loop)
+        return loop
+
+    threads_before = set(threading.enumerate())
+    with (
+        patch(
+            "google.cloud.alloydbconnector.connector.asyncio.new_event_loop",
+            side_effect=tracking_new_event_loop,
+        ),
+        patch.object(
+            Thread, "start", side_effect=RuntimeError("can't start new thread")
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            Connector(credentials=credentials)
+    assert set(threading.enumerate()) - threads_before == set()
+    assert len(created_loops) == 1
+    assert created_loops[0].is_closed() is True
+
+
+def test_Connector_init_loop_start_timeout_cleans_up_loop_and_thread(
+    credentials: FakeCredentials,
+) -> None:
+    """Test that timing out waiting for the background event loop to start
+    raises TimeoutError, stops the thread, and closes the event loop."""
+    created_loops: list[asyncio.AbstractEventLoop] = []
+    real_new_event_loop = asyncio.new_event_loop
+
+    def tracking_new_event_loop() -> asyncio.AbstractEventLoop:
+        loop = real_new_event_loop()
+        created_loops.append(loop)
+        return loop
+
+    fake_event = MagicMock()
+    fake_event.set = lambda: None
+    fake_event.wait.return_value = False
+    threads_before = set(threading.enumerate())
+    with (
+        patch(
+            "google.cloud.alloydbconnector.connector.asyncio.new_event_loop",
+            side_effect=tracking_new_event_loop,
+        ),
+        patch(
+            "google.cloud.alloydbconnector.connector.Event",
+            return_value=fake_event,
+        ),
+    ):
+        with pytest.raises(
+            TimeoutError,
+            match="Timed out waiting for background event loop to start.",
+        ):
+            Connector(credentials=credentials)
+    assert set(threading.enumerate()) - threads_before == set()
+    assert len(created_loops) == 1
+    assert created_loops[0].is_running() is False
+    assert created_loops[0].is_closed() is True
+    fake_event.wait.assert_called_once()
+    assert fake_event.wait.call_args.kwargs["timeout"] > 0
+
+
+def test_Connector_init_loop_start_timeout_does_not_close_loop_if_thread_alive(
+    credentials: FakeCredentials,
+) -> None:
+    """Test that a loop-start timeout raises TimeoutError without hanging or
+    closing the loop if the background thread does not exit in time."""
+    created_loops: list[asyncio.AbstractEventLoop] = []
+    created_threads: list[Thread] = []
+    release = Event()
+    real_new_event_loop = asyncio.new_event_loop
+
+    def tracking_new_event_loop() -> asyncio.AbstractEventLoop:
+        loop = real_new_event_loop()
+        loop.run_forever = release.wait  # type: ignore[method-assign]
+        created_loops.append(loop)
+        return loop
+
+    def tracking_thread(*args: Any, **kwargs: Any) -> Thread:
+        thread = Thread(*args, **kwargs)
+        created_threads.append(thread)
+        return thread
+
+    try:
+        with (
+            patch(
+                "google.cloud.alloydbconnector.connector.asyncio.new_event_loop",
+                side_effect=tracking_new_event_loop,
+            ),
+            patch(
+                "google.cloud.alloydbconnector.connector.Thread",
+                side_effect=tracking_thread,
+            ),
+            patch(
+                "google.cloud.alloydbconnector.connector._LOOP_START_TIMEOUT",
+                0.01,
+            ),
+        ):
+            with pytest.raises(
+                TimeoutError,
+                match="Timed out waiting for background event loop to start.",
+            ):
+                Connector(credentials=credentials)
+        assert len(created_loops) == 1
+        assert created_loops[0].is_closed() is False
+    finally:
+        release.set()
+        for thread in created_threads:
+            thread.join(timeout=5)
+        for loop in created_loops:
+            loop.close()
 
 
 @pytest.mark.parametrize(
