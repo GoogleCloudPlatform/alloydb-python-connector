@@ -14,12 +14,53 @@
 
 from __future__ import annotations
 
+import os
 import re
+from typing import TYPE_CHECKING
+from typing import Optional
 
 import aiofiles
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
+
+if TYPE_CHECKING:
+    from google.auth.credentials import Credentials
+
+_DEFAULT_UNIVERSE_DOMAIN = "googleapis.com"
+_UNIVERSE_DOMAIN_ENV_VAR = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
+
+
+def _resolve_universe_domain(universe_domain: Optional[str]) -> Optional[str]:
+    """Resolve the configured universe domain.
+
+    Precedence:
+    1. Explicit non-empty ``universe_domain`` argument.
+    2. Non-empty ``GOOGLE_CLOUD_UNIVERSE_DOMAIN`` environment variable.
+    3. ``None`` (callers fall back to ``_DEFAULT_UNIVERSE_DOMAIN``).
+    """
+    if universe_domain and universe_domain.strip():
+        return universe_domain.strip()
+    env_universe_domain = os.getenv(_UNIVERSE_DOMAIN_ENV_VAR)
+    if env_universe_domain and env_universe_domain.strip():
+        return env_universe_domain.strip()
+    return None
+
+
+def _validate_universe_domain(
+    configured_universe_domain: str,
+    credentials: Credentials,
+    credentials_name: str = "credentials",
+) -> None:
+    """Validate that credentials match the configured universe domain."""
+    if credentials.universe_domain != configured_universe_domain:
+        raise ValueError(
+            f"The configured universe domain ({configured_universe_domain}) does "
+            f"not match the universe domain found in the {credentials_name} "
+            f"({credentials.universe_domain}). If you haven't "
+            "configured the universe domain explicitly, "
+            f"`{_DEFAULT_UNIVERSE_DOMAIN}` is the default."
+        )
 
 
 async def _write_to_file(

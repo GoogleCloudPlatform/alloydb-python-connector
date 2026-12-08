@@ -57,6 +57,9 @@ from google.cloud.alloydbconnector.telemetry import REFRESH_LAZY_TYPE
 from google.cloud.alloydbconnector.telemetry import TelemetryAttributes
 from google.cloud.alloydbconnector.telemetry import _TelemetryMixin
 from google.cloud.alloydbconnector.types import CacheTypes
+from google.cloud.alloydbconnector.utils import _DEFAULT_UNIVERSE_DOMAIN
+from google.cloud.alloydbconnector.utils import _resolve_universe_domain
+from google.cloud.alloydbconnector.utils import _validate_universe_domain
 from google.cloud.alloydbconnector.utils import generate_keys
 from google.cloud.alloydbconnector.utils import strip_http_prefix
 
@@ -100,8 +103,13 @@ def _record_safely(record: Callable[..., None], *args: Any) -> None:
 SERVER_PROXY_PORT = 5433
 # the maximum amount of time to wait before aborting a metadata exchange
 IO_TIMEOUT = 30
+# the maximum allowed size in bytes of a metadata exchange response, matching
+# the Go connector's maxMessageSize
+MAX_MDX_RESPONSE_BYTES = 16 * 1024  # 16 KiB
+# the maximum number of bytes requested in a single recv() call when reading
+# a metadata exchange response
+_MDX_RECV_CHUNK_SIZE = 4 * 1024  # 4 KiB
 
-_DEFAULT_UNIVERSE_DOMAIN = "googleapis.com"
 _DEFAULT_ALLOYDB_API_ENDPOINT = "alloydb.googleapis.com"
 _ALLOYDB_HOST_TEMPLATE = "alloydb.{universe_domain}"
 
@@ -136,7 +144,9 @@ class Connector(_TelemetryMixin):
             the AlloyDB API endpoint. Defaults to "alloydb.googleapis.com",
             this argument should only be used in development.
         universe_domain (str): The universe domain for AlloyDB API calls.
-            Default: "googleapis.com".
+            If not specified, falls back to the
+            ``GOOGLE_CLOUD_UNIVERSE_DOMAIN`` environment variable, and then
+            to ``"googleapis.com"``.
         enable_iam_auth (bool): Enables automatic IAM database authentication.
         ip_type (str | IPTypes): Default IP type for all AlloyDB connections.
             Defaults to IPTypes.PRIVATE ("PRIVATE") for private IP connections.
@@ -183,7 +193,7 @@ class Connector(_TelemetryMixin):
             refresh_strategy = RefreshStrategy(refresh_strategy.upper())
         self._refresh_strategy = refresh_strategy
         self._user_agent = user_agent
-        self._universe_domain: Optional[str] = universe_domain
+        self._universe_domain: Optional[str] = _resolve_universe_domain(universe_domain)
         # construct service endpoint for AlloyDB API calls
         # if user has not overridden the endpoint, build it from universe domain
         if alloydb_api_endpoint == _DEFAULT_ALLOYDB_API_ENDPOINT:
@@ -203,14 +213,7 @@ class Connector(_TelemetryMixin):
 
         # validate that the universe domain of the credentials matches the
         # universe domain of the service endpoint
-        if self._credentials.universe_domain != self.universe_domain:
-            raise ValueError(
-                f"The configured universe domain ({self.universe_domain}) does "
-                "not match the universe domain found in the credentials "
-                f"({self._credentials.universe_domain}). If you haven't "
-                "configured the universe domain explicitly, `googleapis.com` "
-                "is the default."
-            )
+        _validate_universe_domain(self.universe_domain, self._credentials)
 
         # initialize credentials for authenticating with the DB
         if db_credentials:
@@ -229,6 +232,12 @@ class Connector(_TelemetryMixin):
             else:
                 # let google-auth resolve ADC at the narrower scope
                 self._db_credentials, _ = default(scopes=scopes)
+
+        # validate that the universe domain of the DB credentials matches the
+        # universe domain of the service endpoint
+        _validate_universe_domain(
+            self.universe_domain, self._db_credentials, "db_credentials"
+        )
         self._keys = asyncio.wrap_future(
             asyncio.run_coroutine_threadsafe(generate_keys(), self._loop),
             loop=self._loop,
@@ -237,7 +246,7 @@ class Connector(_TelemetryMixin):
         self._static_conn_info = static_conn_info
         self._closed = False
         # built-in telemetry, off until a public option controls it
-        self._init_telemetry(False, self._credentials)
+        self._init_telemetry(False, self._credentials, self.universe_domain)
 
     @property
     def universe_domain(self) -> str:
@@ -299,6 +308,7 @@ class Connector(_TelemetryMixin):
                 self._credentials,
                 user_agent=self._user_agent,
                 driver=driver,
+                universe_domain=self.universe_domain,
             )
         enable_iam_auth = kwargs.pop("enable_iam_auth", self._enable_iam_auth)
 
@@ -557,20 +567,30 @@ class Connector(_TelemetryMixin):
             message_len_buffer_size -= len(chunk)
 
         (message_len,) = struct.unpack(">I", message_len_buffer)
+        if message_len == 0:
+            raise ValueError(
+                "Metadata exchange response length must be greater than 0."
+            )
+        if message_len > MAX_MDX_RESPONSE_BYTES:
+            raise ValueError(
+                f"Metadata exchange response length {message_len} exceeds "
+                f"maximum allowed size of {MAX_MDX_RESPONSE_BYTES} bytes."
+            )
 
-        # read metadata exchange message
-        buffer = b""
-        while message_len > 0:
-            chunk = sock.recv(message_len)
+        # read metadata exchange message in bounded chunks
+        chunks: list[bytes] = []
+        remaining = message_len
+        while remaining > 0:
+            chunk = sock.recv(min(remaining, _MDX_RECV_CHUNK_SIZE))
             if not chunk:
                 raise RuntimeError(
                     "Connection closed while performing metadata exchange!"
                 )
-            buffer += chunk
-            message_len -= len(chunk)
+            chunks.append(chunk)
+            remaining -= len(chunk)
 
         # parse metadata exchange response from buffer
-        resp.ParseFromString(buffer)
+        resp.ParseFromString(b"".join(chunks))
 
         # reset socket back to blocking mode
         sock.setblocking(True)

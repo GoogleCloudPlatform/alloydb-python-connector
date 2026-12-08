@@ -19,6 +19,8 @@ import struct
 from threading import Event
 from threading import Thread
 import time
+import tracemalloc
+from typing import Optional
 from typing import Union
 
 from mock import MagicMock
@@ -32,9 +34,12 @@ import pytest
 
 from google.api_core.exceptions import RetryError
 from google.api_core.retry.retry_unary import Retry
+import google.cloud.alloydb_connectors_v1.proto.resources_pb2 as connectorspb
 from google.cloud.alloydbconnector import Connector
 from google.cloud.alloydbconnector import IPTypes
 from google.cloud.alloydbconnector.client import AlloyDBClient
+from google.cloud.alloydbconnector.connector import _MDX_RECV_CHUNK_SIZE
+from google.cloud.alloydbconnector.connector import MAX_MDX_RESPONSE_BYTES
 from google.cloud.alloydbconnector.connector import _dial_phase
 from google.cloud.alloydbconnector.connector import _tag_dial_phase
 from google.cloud.alloydbconnector.exceptions import ClosedConnectorError
@@ -52,6 +57,7 @@ from google.cloud.alloydbconnector.telemetry import SHUTDOWN_TIMEOUT_MS
 from google.cloud.alloydbconnector.telemetry import NullMetricRecorder
 from google.cloud.alloydbconnector.telemetry import TelemetryAttributes
 from google.cloud.alloydbconnector.utils import generate_keys
+from google.oauth2.credentials import Credentials as OAuth2Credentials
 
 
 def test_Connector_init(credentials: FakeCredentials) -> None:
@@ -549,6 +555,198 @@ def test_configured_universe_domain_mismatched_credentials() -> None:
     assert exc_info.value.args[0] == err_msg
 
 
+@pytest.mark.parametrize("enable_iam_auth", [False, True])
+def test_default_universe_domain_mismatched_db_credentials(
+    enable_iam_auth: bool,
+) -> None:
+    """Test that mismatched explicit db_credentials raises ValueError on a
+    default universe Connector, regardless of enable_iam_auth.
+    """
+    admin_creds = OAuth2Credentials(token="gdu-token", universe_domain="googleapis.com")
+    tpc_creds = OAuth2Credentials(token="tpc-token", universe_domain="apis-tpclp.goog")
+    with pytest.raises(ValueError) as exc_info:
+        Connector(
+            credentials=admin_creds,
+            db_credentials=tpc_creds,
+            enable_iam_auth=enable_iam_auth,
+            refresh_strategy="lazy",
+        )
+    assert exc_info.value.args[0] == (
+        "The configured universe domain (googleapis.com) does "
+        "not match the universe domain found in the db_credentials "
+        "(apis-tpclp.goog). If you haven't "
+        "configured the universe domain explicitly, `googleapis.com` "
+        "is the default."
+    )
+
+
+def test_configured_universe_domain_mismatched_db_credentials() -> None:
+    """Test that GDU db_credentials raises ValueError on a TPC Connector."""
+    universe_domain = "apis-tpclp.goog"
+    admin_creds = FakeCredentials()
+    admin_creds._universe_domain = universe_domain
+    db_creds = FakeCredentials()  # defaults to googleapis.com
+    with pytest.raises(ValueError) as exc_info:
+        Connector(
+            credentials=admin_creds,
+            db_credentials=db_creds,
+            universe_domain=universe_domain,
+            enable_iam_auth=True,
+        )
+    assert exc_info.value.args[0] == (
+        f"The configured universe domain ({universe_domain}) does "
+        "not match the universe domain found in the db_credentials "
+        "(googleapis.com). If you haven't "
+        "configured the universe domain explicitly, `googleapis.com` "
+        "is the default."
+    )
+
+
+def test_adc_with_mismatched_db_credentials() -> None:
+    """Test that mismatched explicit db_credentials raises ValueError when
+    primary credentials come from ADC.
+    """
+    tpc_db_creds = FakeCredentials()
+    tpc_db_creds._universe_domain = "apis-tpclp.goog"
+    with patch(
+        "google.cloud.alloydbconnector.connector.default",
+        return_value=(FakeCredentials(), "test-project"),
+    ):
+        with pytest.raises(ValueError, match="universe domain"):
+            Connector(db_credentials=tpc_db_creds, enable_iam_auth=True)
+
+
+def test_configured_universe_domain_matching_db_credentials() -> None:
+    """Test that matching TPC credentials and db_credentials succeed."""
+    universe_domain = "apis-tpclp.goog"
+    admin_creds = FakeCredentials()
+    admin_creds._universe_domain = universe_domain
+    db_creds = FakeCredentials()
+    db_creds._universe_domain = universe_domain
+    with Connector(
+        credentials=admin_creds,
+        db_credentials=db_creds,
+        universe_domain=universe_domain,
+        enable_iam_auth=True,
+    ) as connector:
+        assert connector.universe_domain == universe_domain
+        assert connector._db_credentials is db_creds
+
+
+@pytest.mark.parametrize(
+    "env_ud, opt_ud, api_endpoint, want_ud, want_endpoint",
+    [
+        (
+            "env-universe.cloud",
+            None,
+            "alloydb.googleapis.com",
+            "env-universe.cloud",
+            "alloydb.env-universe.cloud",
+        ),
+        (
+            "env-universe.cloud",
+            "option-universe.cloud",
+            "alloydb.googleapis.com",
+            "option-universe.cloud",
+            "alloydb.option-universe.cloud",
+        ),
+        (
+            "sovereign-cloud.de",
+            "googleapis.com",
+            "alloydb.googleapis.com",
+            "googleapis.com",
+            "alloydb.googleapis.com",
+        ),
+        (
+            "env-universe.cloud",
+            None,
+            "https://custom.alloydb.endpoint",
+            "env-universe.cloud",
+            "custom.alloydb.endpoint",
+        ),
+        (
+            "",
+            None,
+            "alloydb.googleapis.com",
+            "googleapis.com",
+            "alloydb.googleapis.com",
+        ),
+    ],
+)
+def test_universe_domain_resolution_precedence(
+    env_ud: str,
+    opt_ud: Union[str, None],
+    api_endpoint: str,
+    want_ud: str,
+    want_endpoint: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test universe domain precedence: explicit option -> env var -> default."""
+    monkeypatch.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", env_ud)
+    creds = FakeCredentials()
+    creds._universe_domain = want_ud
+    db_creds = FakeCredentials()
+    db_creds._universe_domain = want_ud
+    with Connector(
+        credentials=creds,
+        db_credentials=db_creds,
+        universe_domain=opt_ud,
+        alloydb_api_endpoint=api_endpoint,
+    ) as connector:
+        assert connector.universe_domain == want_ud
+        assert connector._alloydb_api_endpoint == want_endpoint
+
+
+def test_universe_domain_env_var_mismatched_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that GOOGLE_CLOUD_UNIVERSE_DOMAIN rejects mismatched credentials."""
+    monkeypatch.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "env-universe.cloud")
+    gdu_creds = FakeCredentials()
+    with pytest.raises(ValueError, match="universe domain"):
+        Connector(credentials=gdu_creds)
+
+
+def test_universe_domain_env_var_mismatched_db_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that GOOGLE_CLOUD_UNIVERSE_DOMAIN rejects mismatched db_credentials."""
+    monkeypatch.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "env-universe.cloud")
+    env_creds = FakeCredentials()
+    env_creds._universe_domain = "env-universe.cloud"
+    gdu_db_creds = FakeCredentials()
+    with pytest.raises(ValueError, match="db_credentials"):
+        Connector(credentials=env_creds, db_credentials=gdu_db_creds)
+
+
+@pytest.mark.parametrize("env_ud", ["sovereign-cloud.de", ""])
+def test_connect_passes_universe_domain_to_client(
+    env_ud: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test that lazy AlloyDBClient init receives the connector's resolved
+    universe_domain and overrides GOOGLE_CLOUD_UNIVERSE_DOMAIN.
+    """
+    monkeypatch.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", env_ud)
+    creds = FakeCredentials()
+    with Connector(
+        credentials=creds,
+        universe_domain="googleapis.com",
+        refresh_strategy="lazy",
+    ) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.lazy.LazyRefreshCache.connect_info",
+            side_effect=RuntimeError("stop after client init"),
+        ):
+            with pytest.raises(RuntimeError, match="stop after client init"):
+                connector.connect(
+                    "projects/p/locations/r/clusters/c/instances/i",
+                    "pg8000",
+                )
+        assert connector._client is not None
+        assert connector._client._client.universe_domain == "googleapis.com"
+
+
 @pytest.mark.usefixtures("proxy_server")
 def test_static_connection_info_dial_error_is_not_masked(
     credentials: FakeCredentials, fake_client: FakeAlloyDBClient
@@ -995,3 +1193,223 @@ def test_metric_recorder_accepts_any_static_conn_info_key(
     with Connector(credentials) as connector:
         mr = connector._metric_recorder("my-instance")
     assert isinstance(mr, NullMetricRecorder)
+
+
+class _FakeMdxSocket:
+    """In-memory socket double that yields scripted chunks and records recv sizes."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = list(chunks)
+        self.recv_sizes: list[int] = []
+        self.sent = bytearray()
+        self.timeouts: list[Optional[float]] = []
+        self.blocking: Optional[bool] = None
+        self.closed = False
+
+    def settimeout(self, timeout: Optional[float]) -> None:
+        self.timeouts.append(timeout)
+
+    def setblocking(self, flag: bool) -> None:
+        self.blocking = flag
+
+    def sendall(self, data: bytes) -> None:
+        self.sent.extend(data)
+
+    def recv(self, bufsize: int) -> bytes:
+        self.recv_sizes.append(bufsize)
+        if not self._chunks:
+            return b""
+        chunk = self._chunks[0]
+        if len(chunk) <= bufsize:
+            self._chunks.pop(0)
+            return chunk
+        self._chunks[0] = chunk[bufsize:]
+        return chunk[:bufsize]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    "oversized_len",
+    [
+        MAX_MDX_RESPONSE_BYTES + 1,
+        0xFFFFFFFF,
+    ],
+)
+def test_metadata_exchange_rejects_oversized_response_length(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+    oversized_len: int,
+) -> None:
+    """A response length above MAX_MDX_RESPONSE_BYTES is rejected before any
+    payload recv() call is made."""
+    sock = _FakeMdxSocket([struct.pack(">I", oversized_len)])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            ValueError,
+            match=(
+                f"Metadata exchange response length {oversized_len} exceeds "
+                f"maximum allowed size of {MAX_MDX_RESPONSE_BYTES} bytes."
+            ),
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+    # Only the 4-byte length header was read; no payload recv was attempted.
+    assert sock.recv_sizes == [4]
+
+
+def test_metadata_exchange_rejects_zero_response_length(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """A zero-length response header is rejected before reading any payload."""
+    sock = _FakeMdxSocket([struct.pack(">I", 0)])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            ValueError,
+            match="Metadata exchange response length must be greater than 0.",
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+    assert sock.recv_sizes == [4]
+
+
+def test_metadata_exchange_oversized_header_does_not_allocate_and_closes_socket(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """Sending a 0xFFFFFFFF length header over a real socket must fail fast
+    without allocating a 4 GiB receive buffer, close the socket, and tag the
+    error as a metadata-exchange failure."""
+    client_sock, peer_sock = socket.socketpair()
+
+    def malicious_peer() -> None:
+        try:
+            peer_sock.settimeout(5)
+            peer_sock.recv(4096)
+            peer_sock.sendall(b"\xff\xff\xff\xff")
+        finally:
+            peer_sock.close()
+
+    peer_thread = Thread(target=malicious_peer, daemon=True)
+    peer_thread.start()
+    ctx = MagicMock()
+    ctx.wrap_socket.return_value = client_sock
+
+    tracemalloc.start()
+    try:
+        with Connector(credentials) as connector:
+            connector._client = fake_client
+            with patch("socket.create_connection", return_value=MagicMock()):
+                with pytest.raises(
+                    ValueError,
+                    match="exceeds maximum allowed size",
+                ) as exc_info:
+                    connector.metadata_exchange(INSTANCE_URI, "127.0.0.1", ctx, False)
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        peer_thread.join(timeout=5)
+        client_sock.close()
+
+    assert peak_bytes < 1024 * 1024
+    assert _dial_phase(exc_info.value, default="") == DIAL_MDX_ERROR
+    assert client_sock.fileno() == -1
+
+
+def test_metadata_exchange_exact_max_response_size_reads_in_bounded_chunks(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """A valid response of exactly MAX_MDX_RESPONSE_BYTES succeeds, reads in
+    chunks bounded by _MDX_RECV_CHUNK_SIZE, restores blocking mode, and leaves
+    subsequent database protocol bytes untouched."""
+    # response_code=OK takes 2 bytes; field 2 tag + 2-byte varint length take 3 bytes.
+    payload = connectorspb.MetadataExchangeResponse(
+        response_code=connectorspb.MetadataExchangeResponse.OK,
+        error="a" * (MAX_MDX_RESPONSE_BYTES - 5),
+    ).SerializeToString()
+    assert len(payload) == MAX_MDX_RESPONSE_BYTES
+
+    trailing = b"postgres-startup-bytes"
+    sock = _FakeMdxSocket([struct.pack(">I", len(payload)) + payload + trailing])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        returned = connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+
+    assert returned is sock
+    assert sock.blocking is True
+    assert sock.recv_sizes[0] == 4
+    assert len(sock.recv_sizes) > 2
+    assert all(size <= _MDX_RECV_CHUNK_SIZE for size in sock.recv_sizes[1:])
+    assert sock.recv(len(trailing)) == trailing
+
+
+def test_metadata_exchange_handles_fragmented_short_reads(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """Both the 4-byte length header and payload reassemble properly when
+    arriving as single-byte reads."""
+    payload = connectorspb.MetadataExchangeResponse(
+        response_code=connectorspb.MetadataExchangeResponse.OK
+    ).SerializeToString()
+    frame = struct.pack(">I", len(payload)) + payload
+    sock = _FakeMdxSocket([bytes([b]) for b in frame])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        returned = connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+    assert returned is sock
+    assert sock.blocking is True
+
+
+def test_metadata_exchange_eof_while_reading_length(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """Premature EOF during the 4-byte length header raises RuntimeError."""
+    sock = _FakeMdxSocket([b"\x00\x00"])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            RuntimeError,
+            match="Connection closed while getting metadata exchange length!",
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+
+
+def test_metadata_exchange_eof_while_reading_payload(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """Premature EOF while reading the payload raises RuntimeError and never
+    requests more than _MDX_RECV_CHUNK_SIZE bytes per recv()."""
+    sock = _FakeMdxSocket([struct.pack(">I", MAX_MDX_RESPONSE_BYTES), b"partial"])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            RuntimeError,
+            match="Connection closed while performing metadata exchange!",
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+    assert all(size <= _MDX_RECV_CHUNK_SIZE for size in sock.recv_sizes[1:])
+
+
+def test_metadata_exchange_error_response(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+) -> None:
+    """A non-OK MetadataExchangeResponse raises ValueError with the server error."""
+    payload = connectorspb.MetadataExchangeResponse(
+        response_code=connectorspb.MetadataExchangeResponse.ERROR,
+        error="IAM check failed",
+    ).SerializeToString()
+    sock = _FakeMdxSocket([struct.pack(">I", len(payload)) + payload])
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(
+            ValueError,
+            match="Metadata Exchange request has failed with error: IAM check failed",
+        ):
+            connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
