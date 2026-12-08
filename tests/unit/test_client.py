@@ -321,6 +321,8 @@ async def test_client_parent_segment_escaping(credentials: FakeCredentials) -> N
         "projects/google.com:test-project/locations/us-central1/clusters/test-cluster",
         "projects/proj%2Fextra/locations/reg%3Fx%3D1/clusters/clust%23frag/instances/inst%2Fsub",
     ]
+
+
 @pytest.mark.parametrize("driver", ["pg8000", "psycopg", "asyncpg"])
 @pytest.mark.parametrize("env_ud", [None, "", "other-universe.cloud"])
 @pytest.mark.parametrize("universe_domain", ["googleapis.com", "my-universe.cloud"])
