@@ -110,6 +110,9 @@ MAX_MDX_RESPONSE_BYTES = 16 * 1024  # 16 KiB
 # the maximum number of bytes requested in a single recv() call when reading
 # a metadata exchange response
 _MDX_RECV_CHUNK_SIZE = 4 * 1024  # 4 KiB
+# the maximum amount of time in seconds to wait for the background event loop
+# thread to start (and to join it during __init__ failure cleanup)
+_LOOP_START_TIMEOUT = 10
 
 _DEFAULT_ALLOYDB_API_ENDPOINT = "alloydb.googleapis.com"
 _ALLOYDB_HOST_TEMPLATE = "alloydb.{universe_domain}"
@@ -250,7 +253,14 @@ class Connector(_TelemetryMixin):
         self._thread = Thread(target=self._loop.run_forever, daemon=True)
         try:
             self._thread.start()
-            loop_started.wait()
+            # Wait until the loop is running before scheduling work or
+            # returning. This prevents a race where an immediate close() hangs,
+            # since close() only stops the loop if is_running() before calling
+            # thread.join() with no timeout.
+            if not loop_started.wait(timeout=_LOOP_START_TIMEOUT):
+                raise TimeoutError(
+                    "Timed out waiting for background event loop to start."
+                )
             self._keys = asyncio.wrap_future(
                 asyncio.run_coroutine_threadsafe(generate_keys(), self._loop),
                 loop=self._loop,
@@ -258,8 +268,9 @@ class Connector(_TelemetryMixin):
         except BaseException:
             if self._thread.is_alive():
                 self._loop.call_soon_threadsafe(self._loop.stop)
-                self._thread.join()
-            self._loop.close()
+                self._thread.join(timeout=_LOOP_START_TIMEOUT)
+            if not self._thread.is_alive():
+                self._loop.close()
             raise
 
     @property
