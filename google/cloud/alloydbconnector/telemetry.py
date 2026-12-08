@@ -19,8 +19,8 @@ Cloud Monitoring exporter. Metrics are exported to the
 alloydb.googleapis.com/client/connector system metric prefix. Presently,
 these metrics aren't public but will be made public in the future.
 
-The telemetry is wired into the Connector and AsyncConnector but not yet
-enabled, and there is no public option to turn it on yet.
+The telemetry is enabled by default and can be disabled via the
+"enable_builtin_telemetry" option on the Connector or AsyncConnector.
 
 Architecture
 ------------
@@ -339,6 +339,12 @@ def _system_metrics_exporter_class() -> Any:
         # rather than the shutdown deadline, so the budget close() allows has
         # to be applied here.
         _max_write_timeout_s: Optional[float] = None
+        # Set by _TelemetryProvider.shutdown for the final export, which is
+        # best effort: Cloud Monitoring rejects a point written sooner than
+        # the metric's sampling period after the previous one, so a flush
+        # shortly after a periodic export routinely fails with
+        # FAILED_PRECONDITION. Nothing can act on that, so it is not logged.
+        _best_effort: bool = False
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             super().__init__(*args, **kwargs)
@@ -377,7 +383,8 @@ def _system_metrics_exporter_class() -> Any:
             except Exception as e:
                 # Failures upstream does not catch itself, e.g. while
                 # converting data points into time series.
-                logger.debug(f"Built-in metrics export failed: {e}")
+                if not self._best_effort:
+                    logger.debug(f"Built-in metrics export failed: {e}")
                 return MetricExportResult.FAILURE
             finally:
                 with self._export_lock:
@@ -386,7 +393,8 @@ def _system_metrics_exporter_class() -> Any:
                 # The write failed. Upstream would have reported this with
                 # logger.error on a logger this library does not own, so
                 # _batch_write hands the error over instead of raising.
-                logger.debug(f"Built-in metrics export failed: {self._write_error}")
+                if not self._best_effort:
+                    logger.debug(f"Built-in metrics export failed: {self._write_error}")
                 self._write_error = None
                 return MetricExportResult.FAILURE
             return result
@@ -691,6 +699,8 @@ class _TelemetryProvider:
         # to that last export, so the RPC has to be capped from here for the
         # flush to actually fit in the budget.
         self._exporter._max_write_timeout_s = max(timeout_millis, 0) / 1000
+        # The final export is best effort; see _SystemMetricsExporter.
+        self._exporter._best_effort = True
         self._provider.shutdown(timeout_millis=timeout_millis)
         return not self._exporter.export_in_flight
 

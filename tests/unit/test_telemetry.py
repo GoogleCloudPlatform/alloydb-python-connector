@@ -312,14 +312,42 @@ class TestTelemetryProviderExport:
             "my-proj", "us-central1", "my-cluster", "my-inst"
         )
         mr.record_dial_count(TelemetryAttributes(dial_status=DIAL_SUCCESS))
-        with _captured_logs("google.cloud.alloydbconnector.telemetry") as ours:
-            with _captured_logs("opentelemetry.exporter.cloud_monitoring") as theirs:
-                provider.shutdown()
+        try:
+            with _captured_logs("google.cloud.alloydbconnector.telemetry") as ours:
+                with _captured_logs(
+                    "opentelemetry.exporter.cloud_monitoring"
+                ) as theirs:
+                    # A periodic export; the final one on shutdown is silent.
+                    provider._provider.force_flush()
+        finally:
+            provider.shutdown()
 
         assert [r.levelname for r in theirs] == []
         assert [r for r in ours if "permission denied" in r.getMessage()], (
             "the write failure was not reported on this library's logger"
         )
+
+    def test_final_export_is_attempted_but_its_failure_is_silent(self) -> None:
+        """The flush on shutdown is best effort. Cloud Monitoring rejects a
+        point written within the metric's sampling period of the previous
+        one, so a flush soon after a periodic export routinely fails, and
+        nothing can act on that."""
+        provider, client, _ = self._provider_and_client()
+        client.create_service_time_series.side_effect = Exception(
+            "One or more points were written more frequently than the maximum "
+            "sampling period configured for the metric."
+        )
+        mr = provider.create_metric_recorder(
+            "my-proj", "us-central1", "my-cluster", "my-inst"
+        )
+        mr.record_dial_count(TelemetryAttributes(dial_status=DIAL_SUCCESS))
+        with _captured_logs("google.cloud.alloydbconnector.telemetry") as ours:
+            with _captured_logs("opentelemetry.exporter.cloud_monitoring") as theirs:
+                provider.shutdown()  # must not raise
+
+        assert client.create_service_time_series.called
+        assert [r.getMessage() for r in ours] == []
+        assert [r.getMessage() for r in theirs] == []
 
     def test_conversion_failure_is_swallowed(self) -> None:
         """Failures upstream does not catch itself must not escape the
@@ -334,8 +362,12 @@ class TestTelemetryProviderExport:
             "export",
             side_effect=Exception("cannot convert data point"),
         ):
-            with _captured_logs("google.cloud.alloydbconnector.telemetry") as ours:
-                provider.shutdown()  # must not raise
+            try:
+                with _captured_logs("google.cloud.alloydbconnector.telemetry") as ours:
+                    # A periodic export; the final one on shutdown is silent.
+                    provider._provider.force_flush()  # must not raise
+            finally:
+                provider.shutdown()  # must not raise either
 
         assert [r for r in ours if "cannot convert data point" in r.getMessage()]
 
