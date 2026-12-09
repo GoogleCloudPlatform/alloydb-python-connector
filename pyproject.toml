@@ -43,6 +43,10 @@ classifiers = [
 dependencies = [
     "aiofiles",
     "cryptography>=46.0.5",
+    # Looks up the TXT record of a DNS name (e.g. a write endpoint), which the
+    # standard library cannot do. 2.6.1 is the first usable release with the
+    # fix for CVE-2023-29483, which let a forged reply make a lookup fail.
+    "dnspython>=2.6.1",
     "requests",
     # 2.63.3 is the earliest release containing all universe-domain fixes for
     # external account, service account, and impersonated credentials as well

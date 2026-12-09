@@ -12,20 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import socket
 import ssl
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from mocks import WRITE_ENDPOINT
 from mocks import FakeInstance
+from mocks import FakeTLSServer
 import pytest
 
 from google.cloud.alloydbconnector import IPTypes
 from google.cloud.alloydbconnector.connection_info import ConnectionInfo
+from google.cloud.alloydbconnector.connection_info import _ServerNameSSLContext
 from google.cloud.alloydbconnector.exceptions import IPTypeNotFoundError
 
 
@@ -72,6 +77,77 @@ async def test_ConnectionInfo_caches_sslcontext() -> None:
     # calling create_ssl_context should no-op with an existing 'context'
     await info.create_ssl_context()
     assert info.context == "context"
+
+
+async def test_ConnectionInfo_server_name_sslcontext(conn_info: ConnectionInfo) -> None:
+    """A context for a server name is built like the default context, and
+    cached separately from it."""
+    context = await conn_info.create_ssl_context(WRITE_ENDPOINT)
+    assert isinstance(context, _ServerNameSSLContext)
+    assert context.server_name == WRITE_ENDPOINT
+    assert context.minimum_version == ssl.TLSVersion.TLSv1_3
+    assert context.check_hostname is True
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert await conn_info.create_ssl_context(WRITE_ENDPOINT) is context
+
+    other_context = await conn_info.create_ssl_context("other-endpoint.example.com")
+    assert other_context is not context
+    assert other_context.server_name == "other-endpoint.example.com"
+
+    # the default context is neither replaced nor a server name context
+    default_context = await conn_info.create_ssl_context()
+    assert type(default_context) is ssl.SSLContext
+    assert conn_info.context is default_context
+    assert await conn_info.create_ssl_context() is default_context
+
+
+async def test_server_name_sslcontext_verifies_against_server_name(
+    conn_info: ConnectionInfo, tls_server: FakeTLSServer
+) -> None:
+    """Connecting to an IP address through the event loop, as asyncpg does,
+    makes the loop pass that IP address as the server name. The certificate
+    must be verified against the server name of the context instead."""
+    context = await conn_info.create_ssl_context(WRITE_ENDPOINT)
+    _, writer = await asyncio.open_connection("127.0.0.1", tls_server.port, ssl=context)
+    ssl_object = writer.get_extra_info("ssl_object")
+    assert ssl_object.server_hostname == WRITE_ENDPOINT
+    writer.close()
+    assert tls_server.server_names == [WRITE_ENDPOINT]
+
+    # The server certificate is valid for 127.0.0.1, but does not carry this
+    # DNS name.
+    context = await conn_info.create_ssl_context(
+        "other-endpoint.global.alloydb-psa.goog"
+    )
+    with pytest.raises(ssl.SSLCertVerificationError):
+        await asyncio.open_connection("127.0.0.1", tls_server.port, ssl=context)
+
+
+async def test_server_name_sslcontext_wrap_socket(
+    conn_info: ConnectionInfo, tls_server: FakeTLSServer
+) -> None:
+    context = await conn_info.create_ssl_context(WRITE_ENDPOINT)
+
+    def connect() -> str:
+        with socket.create_connection(("127.0.0.1", tls_server.port)) as sock:
+            with context.wrap_socket(sock, server_hostname="127.0.0.1") as tls_sock:
+                return tls_sock.server_hostname
+
+    assert await asyncio.to_thread(connect) == WRITE_ENDPOINT
+    assert tls_server.server_names == [WRITE_ENDPOINT]
+
+
+async def test_default_sslcontext_verifies_against_address(
+    conn_info: ConnectionInfo, tls_server: FakeTLSServer
+) -> None:
+    """The default context is unchanged: the certificate is verified against
+    the address being connected to."""
+    context = await conn_info.create_ssl_context()
+    _, writer = await asyncio.open_connection("127.0.0.1", tls_server.port, ssl=context)
+    assert writer.get_extra_info("ssl_object").server_hostname == "127.0.0.1"
+    writer.close()
+    # no server name is sent for an IP address
+    assert tls_server.server_names in ([], [None])
 
 
 @pytest.mark.parametrize(

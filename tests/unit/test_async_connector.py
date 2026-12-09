@@ -12,29 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import ssl
 from threading import Event
 import time
 from typing import Any
+from typing import Callable
 from typing import Union
 
 import asyncpg
 from mock import call
 from mock import patch
+from mocks import WRITE_ENDPOINT
 from mocks import FakeAlloyDBClient
 from mocks import FakeAsyncConnection
 from mocks import FakeConnectionInfo
 from mocks import FakeCredentials
 from mocks import FakeCredentialsRequiresScopes
+from mocks import FakeDnsResolver
+from mocks import FakeInstance
+from mocks import FakeTLSServer
 import pytest
 
 from google.api_core.exceptions import RetryError
 from google.api_core.retry.retry_unary_async import AsyncRetry
 from google.cloud.alloydbconnector import AsyncConnector
+from google.cloud.alloydbconnector import DefaultResolver
+from google.cloud.alloydbconnector import DnsResolver
 from google.cloud.alloydbconnector import IPTypes
 from google.cloud.alloydbconnector.client import AlloyDBClient
 from google.cloud.alloydbconnector.connection_info import ConnectionInfo
+from google.cloud.alloydbconnector.connection_info import _ServerNameSSLContext
 from google.cloud.alloydbconnector.exceptions import ClosedConnectorError
+from google.cloud.alloydbconnector.exceptions import DnsResolutionError
 from google.cloud.alloydbconnector.exceptions import IPTypeNotFoundError
 from google.cloud.alloydbconnector.instance import RefreshAheadCache
 from google.cloud.alloydbconnector.telemetry import DIAL_CACHE_ERROR
@@ -54,9 +64,13 @@ class _RecordingMetricRecorder(NullMetricRecorder):
         self.open_calls = 0
         self.closed_calls = 0
         self.dial_statuses: list[str] = []
+        self.latencies: list[float] = []
 
     def record_dial_count(self, attrs: TelemetryAttributes) -> None:
         self.dial_statuses.append(attrs.dial_status)
+
+    def record_dial_latency(self, latency_ms: float) -> None:
+        self.latencies.append(latency_ms)
 
     def record_open_connection(self, attrs: TelemetryAttributes) -> None:
         self.open_calls += 1
@@ -943,3 +957,542 @@ async def test_async_connect_passes_universe_domain_to_client(
                 await connector.connect(TEST_INSTANCE_NAME, "asyncpg")
         assert connector._client is not None
         assert connector._client._client.universe_domain == "googleapis.com"
+
+
+OTHER_INSTANCE_NAME = "/".join(
+    [
+        "projects",
+        "PROJECT",
+        "locations",
+        "OTHER_REGION",
+        "clusters",
+        "OTHER_CLUSTER_NAME",
+        "instances",
+        "OTHER_INSTANCE_NAME",
+    ],
+)
+# Allows the projects of TEST_INSTANCE_NAME and OTHER_INSTANCE_NAME.
+TEST_ALLOWED_TARGETS = ("projects/PROJECT",)
+
+
+class FakeAsyncpgConnection(FakeAsyncConnection):
+    """Stands in for an asyncpg connection."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.terminated = False
+
+    def terminate(self) -> None:
+        self.terminated = True
+        super().terminate()
+
+    def is_closed(self) -> bool:
+        return self.terminated
+
+
+def _dns_connector(credentials: FakeCredentials, **kwargs: Any) -> AsyncConnector:
+    """An AsyncConnector whose DNS resolver finds a TXT record holding
+    TEST_INSTANCE_NAME for any DNS name."""
+    kwargs.setdefault("enable_builtin_telemetry", False)
+    kwargs.setdefault("dns_allowed_targets", TEST_ALLOWED_TARGETS)
+    connector = AsyncConnector(credentials, resolver=FakeDnsResolver, **kwargs)
+    connector._client = FakeAlloyDBClient()
+    connector._resolver.records = [TEST_INSTANCE_NAME]
+    return connector
+
+
+def _capturing_connect(calls: list) -> Callable[..., Any]:
+    """Stands in for the asyncpg connect helper. Records the IP address, SSL
+    context and connection of each call."""
+
+    async def connect(
+        ip_address: str, ctx: ssl.SSLContext, **kwargs: Any
+    ) -> FakeAsyncpgConnection:
+        conn = FakeAsyncpgConnection()
+        calls.append((ip_address, ctx, conn))
+        return conn
+
+    return connect
+
+
+async def _eventually(predicate: Callable[[], bool], timeout: float = 5) -> bool:
+    """Reports whether predicate becomes true within the timeout."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() > deadline:
+            return False
+        await asyncio.sleep(0.001)
+    return True
+
+
+async def test_connect_with_dns_name(credentials: FakeCredentials) -> None:
+    """With dns_allowed_targets, connect accepts a DNS name (e.g. a write
+    endpoint), connects to the instance its TXT record holds, and has the
+    server certificate verified against the DNS name."""
+    calls: list = []
+    async with _dns_connector(credentials) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.asyncpg.connect", _capturing_connect(calls)
+        ):
+            # equivalent spellings of the DNS name (trailing dot, uppercase)
+            for name in [
+                WRITE_ENDPOINT,
+                WRITE_ENDPOINT + ".",
+                "MY-ENDPOINT.Global.AlloyDB-PSA.goog",
+            ]:
+                await connector.connect(name, "asyncpg", user="u", password="p", db="d")
+        # all share one connection info cache, keyed by the instance
+        assert list(connector._cache) == [TEST_INSTANCE_NAME]
+
+    assert [ip_address for ip_address, _, _ in calls] == ["127.0.0.1"] * 3
+    contexts = [ctx for _, ctx, _ in calls]
+    assert isinstance(contexts[0], _ServerNameSSLContext)
+    assert contexts[0].server_name == WRITE_ENDPOINT
+    # the context is built once for the DNS name
+    assert contexts[1] is contexts[0]
+    assert contexts[2] is contexts[0]
+
+
+async def test_connect_with_dns_resolver_accepts_instance_uri(
+    credentials: FakeCredentials,
+) -> None:
+    """An AsyncConnector with dns_allowed_targets still accepts an instance
+    URI, without a DNS lookup, and has the server certificate verified against
+    the IP address of the instance."""
+    calls: list = []
+    async with _dns_connector(credentials) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.asyncpg.connect", _capturing_connect(calls)
+        ):
+            await connector.connect(
+                TEST_INSTANCE_NAME, "asyncpg", user="u", password="p", db="d"
+            )
+        assert connector._resolver.lookups == []
+        # only connections made through a DNS name are watched
+        assert connector._dns_watcher._conns == {}
+    ((_, ctx, _),) = calls
+    assert type(ctx) is ssl.SSLContext
+
+
+async def test_asyncpg_verifies_server_certificate_against_dns_name(
+    credentials: FakeCredentials,
+    fake_instance: FakeInstance,
+    tls_server: FakeTLSServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """asyncpg connects to the IP address of the instance, and leaves the TLS
+    server name to the event loop, which uses that IP address. When connecting
+    through a DNS name, the certificate must still be verified against the
+    DNS name."""
+    monkeypatch.setattr(
+        "google.cloud.alloydbconnector.asyncpg.SERVER_PROXY_PORT", tls_server.port
+    )
+    async with AsyncConnector(
+        credentials,
+        resolver=FakeDnsResolver,
+        dns_allowed_targets=[f"projects/{fake_instance.project}"],
+    ) as connector:
+        connector._client = FakeAlloyDBClient(fake_instance)
+        connector._resolver.records = [fake_instance.uri()]
+
+        # The fake server closes the connection once the TLS handshake is
+        # done, so the handshake succeeds and the connection attempt fails.
+        with pytest.raises(Exception) as exc_info:
+            await connector.connect(
+                WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d", timeout=5
+            )
+        assert not isinstance(exc_info.value, ssl.SSLCertVerificationError)
+        assert tls_server.server_names == [WRITE_ENDPOINT]
+        assert tls_server.handshakes == 1
+
+        # The server certificate is valid for 127.0.0.1, but does not carry
+        # this DNS name.
+        with pytest.raises(ssl.SSLCertVerificationError):
+            await connector.connect(
+                "other-endpoint.global.alloydb-psa.goog",
+                "asyncpg",
+                user="u",
+                password="p",
+                db="d",
+                timeout=5,
+            )
+        assert tls_server.handshakes == 1
+
+
+async def test_connect_with_dns_name_requires_dns_resolver(
+    credentials: FakeCredentials,
+) -> None:
+    """Without dns_allowed_targets, a DNS name is rejected like any other
+    malformed instance URI."""
+    async with AsyncConnector(credentials) as connector:
+        connector._client = FakeAlloyDBClient()
+        with pytest.raises(ValueError, match="Arg `instance_uri` must have format"):
+            await connector.connect(WRITE_ENDPOINT, "asyncpg")
+
+
+async def test_connect_with_dns_name_lookup_failure(
+    credentials: FakeCredentials,
+) -> None:
+    async with _dns_connector(credentials) as connector:
+        connector._resolver.error = OSError("dns down")
+        with pytest.raises(DnsResolutionError, match="dns down"):
+            await connector.connect(WRITE_ENDPOINT, "asyncpg")
+        assert connector._cache == {}
+
+
+async def test_dns_name_change_terminates_connections(
+    credentials: FakeCredentials,
+) -> None:
+    """When the TXT record of a DNS name points to a different instance, e.g.
+    after a switchover, the connections made through the name to the old
+    instance are closed, so that connection pools reconnect to the new
+    instance."""
+    calls: list = []
+    async with _dns_connector(credentials, failover_period=0.01) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.asyncpg.connect", _capturing_connect(calls)
+        ):
+            await connector.connect(
+                WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+            )
+            # Removing the connection info cache (e.g. after a refresh error)
+            # must not detach earlier connections from the DNS name.
+            await connector._remove_cached(TEST_INSTANCE_NAME)
+            await connector.connect(
+                WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+            )
+
+            connector._resolver.records = [OTHER_INSTANCE_NAME]
+            await connector.connect(
+                WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+            )
+        (_, _, old_conn), (_, _, old_conn_2), (_, _, new_conn) = calls
+        assert await _eventually(lambda: old_conn.terminated)
+        assert await _eventually(lambda: old_conn_2.terminated)
+        assert not new_conn.terminated
+
+
+async def test_dns_name_is_not_looked_up_once_its_connections_are_closed(
+    credentials: FakeCredentials,
+) -> None:
+    """A connection that the application has closed needs no more watching.
+    With none left, the DNS name is not looked up any more."""
+    calls: list = []
+    async with _dns_connector(credentials, failover_period=0.01) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.asyncpg.connect", _capturing_connect(calls)
+        ):
+            await connector.connect(
+                WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+            )
+        watcher = connector._dns_watcher
+        assert WRITE_ENDPOINT in watcher._conns
+
+        ((_, _, conn),) = calls
+        conn.terminate()
+
+        assert await _eventually(lambda: watcher._conns == {})
+        lookups = len(connector._resolver.lookups)
+        await asyncio.sleep(0.05)
+        assert len(connector._resolver.lookups) == lookups
+
+
+async def test_failover_period_of_zero_disables_dns_name_checks(
+    credentials: FakeCredentials,
+) -> None:
+    calls: list = []
+    async with _dns_connector(credentials, failover_period=0) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.asyncpg.connect", _capturing_connect(calls)
+        ):
+            await connector.connect(
+                WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+            )
+        assert connector._dns_watcher._conns == {}
+        assert connector._dns_watcher._task is None
+
+
+@pytest.mark.parametrize("failover_period", [-1, float("nan")])
+async def test_AsyncConnector_init_invalid_failover_period(
+    credentials: FakeCredentials, failover_period: float
+) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        AsyncConnector(credentials, failover_period=failover_period)
+    assert exc_info.value.args[0] == (
+        "Arg `failover_period` must be a non-negative number of seconds, "
+        f"got {failover_period}."
+    )
+
+
+async def test_AsyncConnector_init_rejects_resolver_instance(
+    credentials: FakeCredentials,
+) -> None:
+    """The resolver is given as a class. An instance, which is an easy
+    mistake to make, is rejected with an explanation."""
+    with pytest.raises(TypeError, match="must be a resolver class"):
+        AsyncConnector(credentials, resolver=DnsResolver())  # type: ignore[arg-type]
+
+
+async def test_dns_allowed_targets_selects_resolver(
+    credentials: FakeCredentials,
+) -> None:
+    """Without dns_allowed_targets, AsyncConnector uses DefaultResolver. With
+    dns_allowed_targets, it selects DnsResolver automatically and also accepts
+    an explicit resolver=DnsResolver."""
+    async with AsyncConnector(credentials) as default_conn:
+        assert isinstance(default_conn._resolver, DefaultResolver)
+
+    async with AsyncConnector(credentials, resolver=DefaultResolver) as explicit:
+        assert isinstance(explicit._resolver, DefaultResolver)
+
+    for kwargs in [
+        {"dns_allowed_targets": TEST_ALLOWED_TARGETS},
+        {"dns_allowed_targets": iter(TEST_ALLOWED_TARGETS)},
+        {"resolver": DnsResolver, "dns_allowed_targets": TEST_ALLOWED_TARGETS},
+    ]:
+        async with AsyncConnector(credentials, **kwargs) as dns_conn:
+            assert isinstance(dns_conn._resolver, DnsResolver)
+            assert dns_conn._resolver._allowlist.allows(TEST_INSTANCE_NAME)
+            assert not dns_conn._resolver._allowlist.allows(
+                "projects/other-project/locations/r/clusters/c/instances/i"
+            )
+
+
+@pytest.mark.parametrize(
+    "kwargs, exc_type, match",
+    [
+        (
+            {"resolver": DnsResolver},
+            ValueError,
+            "requires at least one target in `dns_allowed_targets`",
+        ),
+        (
+            {"dns_allowed_targets": []},
+            ValueError,
+            "requires at least one target in `dns_allowed_targets`",
+        ),
+        (
+            {"dns_allowed_targets": iter([])},
+            ValueError,
+            "requires at least one target in `dns_allowed_targets`",
+        ),
+        (
+            {"resolver": DnsResolver, "dns_allowed_targets": []},
+            ValueError,
+            "requires at least one target in `dns_allowed_targets`",
+        ),
+        (
+            {
+                "resolver": DefaultResolver,
+                "dns_allowed_targets": TEST_ALLOWED_TARGETS,
+            },
+            ValueError,
+            "can only be used with `DnsResolver`",
+        ),
+        (
+            {"dns_allowed_targets": ["projects/PROJECT", "my-project"]},
+            ValueError,
+            "Invalid allowed target",
+        ),
+        (
+            {"dns_allowed_targets": ""},
+            TypeError,
+            "Allowed targets must be an iterable of target URI strings",
+        ),
+        (
+            {"dns_allowed_targets": "projects/PROJECT"},
+            TypeError,
+            "Allowed targets must be an iterable of target URI strings",
+        ),
+        (
+            {"dns_allowed_targets": [123]},
+            TypeError,
+            "Each allowed target must be a str",
+        ),
+        (
+            {"dns_allowed_targets": 123},
+            TypeError,
+            "not iterable",
+        ),
+    ],
+)
+async def test_AsyncConnector_init_invalid_dns_allowed_targets(
+    credentials: FakeCredentials,
+    kwargs: dict[str, Any],
+    exc_type: type[Exception],
+    match: str,
+) -> None:
+    with pytest.raises(exc_type, match=match):
+        AsyncConnector(credentials, **kwargs)
+
+
+async def test_connect_with_dns_name_to_disallowed_target_errors(
+    credentials: FakeCredentials,
+) -> None:
+    """When a DNS name's TXT record points to an instance outside the allowed
+    targets, connect fails, the watcher keeps connections to the allowed
+    instance open, and direct instance URIs remain unrestricted."""
+    calls: list = []
+    allowed_cluster = "projects/PROJECT/locations/REGION/clusters/CLUSTER_NAME"
+    async with _dns_connector(
+        credentials,
+        failover_period=0.005,
+        dns_allowed_targets=[allowed_cluster],
+    ) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.asyncpg.connect", _capturing_connect(calls)
+        ):
+            await connector.connect(
+                WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+            )
+            connector._resolver.records = [OTHER_INSTANCE_NAME]
+            with pytest.raises(
+                DnsResolutionError, match="which is not an allowed target"
+            ):
+                await connector.connect(
+                    WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+                )
+            assert OTHER_INSTANCE_NAME not in connector._cache
+            lookups_before = len(connector._resolver.lookups)
+            assert await _eventually(
+                lambda: len(connector._resolver.lookups) >= lookups_before + 3
+            )
+            ((_, _, conn),) = calls
+            assert not conn.terminated
+            # Direct instance URIs are not restricted by dns_allowed_targets.
+            await connector.connect(
+                OTHER_INSTANCE_NAME, "asyncpg", user="u", password="p", db="d"
+            )
+    assert len(calls) == 2
+
+
+async def test_close_stops_dns_name_checks_and_keeps_connections_open(
+    credentials: FakeCredentials,
+) -> None:
+    calls: list = []
+    connector = _dns_connector(credentials, failover_period=0.01)
+    with patch(
+        "google.cloud.alloydbconnector.asyncpg.connect", _capturing_connect(calls)
+    ):
+        await connector.connect(
+            WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+        )
+    task = connector._dns_watcher._task
+    assert task is not None and not task.done()
+
+    await connector.close()
+
+    assert task.done()
+    ((_, _, conn),) = calls
+    assert not conn.terminated
+
+
+async def test_connect_fails_when_connector_is_closed_during_dns_lookup(
+    credentials: FakeCredentials,
+) -> None:
+    """A connect that is waiting for a DNS lookup while the connector is
+    closed fails when the lookup returns. It must not go on to create a
+    connection info cache, whose refresh nothing would stop."""
+    lookup_started = asyncio.Event()
+    finish_lookup = asyncio.Event()
+    close_started = asyncio.Event()
+    finish_close = asyncio.Event()
+
+    class BlockingDnsResolver(FakeDnsResolver):
+        async def _lookup_txt(self, domain_name: str) -> list[str]:
+            lookup_started.set()
+            await finish_lookup.wait()
+            return await super()._lookup_txt(domain_name)
+
+    class SlowToCloseCache(FakeConnectionInfo):
+        async def close(self) -> None:
+            close_started.set()
+            await finish_close.wait()
+
+    calls: list = []
+    connector = AsyncConnector(
+        credentials,
+        resolver=BlockingDnsResolver,
+        dns_allowed_targets=TEST_ALLOWED_TARGETS,
+    )
+    connector._client = FakeAlloyDBClient()
+    connector._resolver.records = [TEST_INSTANCE_NAME]
+    # the cache of another instance, which holds up close
+    connector._cache[OTHER_INSTANCE_NAME] = SlowToCloseCache()
+    with patch(
+        "google.cloud.alloydbconnector.asyncpg.connect", _capturing_connect(calls)
+    ):
+        connect = asyncio.create_task(
+            connector.connect(WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d")
+        )
+        await asyncio.wait_for(lookup_started.wait(), timeout=5)
+        close = asyncio.create_task(connector.close())
+        await asyncio.wait_for(close_started.wait(), timeout=5)
+
+        # the lookup returns while the connector is still being closed
+        finish_lookup.set()
+        with pytest.raises(ClosedConnectorError) as exc_info:
+            await asyncio.wait_for(connect, timeout=5)
+    assert exc_info.value.args[0] == (
+        "Connection attempt failed because the connector was closed while the "
+        "instance was being resolved."
+    )
+    assert list(connector._cache) == [OTHER_INSTANCE_NAME]
+    assert calls == []
+
+    finish_close.set()
+    await asyncio.wait_for(close, timeout=5)
+
+
+async def test_connect_with_dns_name_records_metrics_and_termination(
+    credentials: FakeCredentials,
+) -> None:
+    """AsyncConnector keys metrics by the resolved instance URI, includes DNS
+    lookup time in dial latency, skips metrics on failed DNS lookups, and
+    records closed connections when DnsWatcher terminates stale ones."""
+
+    class SlowDnsResolver(FakeDnsResolver):
+        async def _lookup_txt(self, domain_name: str) -> list[str]:
+            await asyncio.sleep(0.1)
+            return await super()._lookup_txt(domain_name)
+
+    calls: list = []
+    connector = AsyncConnector(
+        credentials,
+        enable_builtin_telemetry=False,
+        resolver=SlowDnsResolver,
+        failover_period=0.01,
+        dns_allowed_targets=TEST_ALLOWED_TARGETS,
+    )
+    connector._client = FakeAlloyDBClient()
+    connector._resolver.records = [TEST_INSTANCE_NAME]
+    connector._enable_builtin_telemetry = True
+    mr = _RecordingMetricRecorder()
+    connector._metric_recorders[TEST_INSTANCE_NAME] = mr
+
+    async with connector:
+        with patch(
+            "google.cloud.alloydbconnector.asyncpg.connect", _capturing_connect(calls)
+        ):
+            await connector.connect(
+                WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+            )
+            assert mr.dial_statuses == ["success"]
+            assert len(mr.latencies) == 1
+            assert mr.latencies[0] >= 80
+            assert mr.open_calls == 1
+            assert mr.closed_calls == 0
+
+            # Switching the TXT record causes DnsWatcher to terminate the old
+            # connection, firing the termination listener once.
+            connector._resolver.records = [OTHER_INSTANCE_NAME]
+            assert await _eventually(lambda: mr.closed_calls == 1)
+
+            # A failed DNS lookup has no resolved instance to report against.
+            connector._resolver.error = OSError("dns down")
+            with pytest.raises(DnsResolutionError):
+                await connector.connect(
+                    WRITE_ENDPOINT, "asyncpg", user="u", password="p", db="d"
+                )
+            assert mr.dial_statuses == ["success"]
