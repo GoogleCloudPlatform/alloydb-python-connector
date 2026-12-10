@@ -23,6 +23,9 @@ Python applications. It provides:
 
 - **Secure connections** — TLS 1.3 encryption and identity verification,
   independent of the database protocol
+- **Post-quantum key exchange** — hybrid ML-KEM key exchange when Python is
+  built with OpenSSL 3.5+ (see
+  [Post-Quantum Cryptography](#post-quantum-cryptography))
 - **IAM-based authorization** — controls who can connect to your AlloyDB
   instances using Google Cloud IAM
 - **No certificate management** — no SSL certificates, firewall rules, or IP
@@ -328,6 +331,21 @@ import logging
 logging.basicConfig(format="%(asctime)s [%(levelname)s]: %(message)s")
 logging.getLogger("google.cloud.alloydbconnector").setLevel(logging.DEBUG)
 ```
+
+### Post-Quantum Cryptography
+
+The connector negotiates the hybrid post-quantum key exchange
+`X25519MLKEM768` automatically when Python's `ssl` module is linked against
+OpenSSL 3.5 or later, protecting database traffic against "harvest now,
+decrypt later" attacks. The connector needs no configuration for this. Check
+which OpenSSL your Python uses with:
+
+```sh
+python -c "import ssl; print(ssl.OPENSSL_VERSION)"
+```
+
+With an older OpenSSL, the connector uses a classical TLS 1.3 key exchange
+instead. This applies to all supported drivers.
 
 ## Import Paths
 
