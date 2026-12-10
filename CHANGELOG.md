@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.16.0](https://github.com/GoogleCloudPlatform/alloydb-python-connector/compare/v1.15.0...v1.16.0) (2026-12-10)
+
+
+### Features
+
+* enable built-in telemetry by default ([#574](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/574)) ([bc7c156](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/bc7c1563925920e21aa24b0d09331e434d6eadda)), refs [#449](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/449)
+* validate db_credentials universe domain and honor GOOGLE_CLOUD_UNIVERSE_DOMAIN ([#602](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/602)) ([b7648ab](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/b7648abd293f33a457c895e970686c28e7843662))
+
+
+### Bug Fixes
+
+* avoid leaking event loop thread when Connector.__init__ raises ([#606](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/606)) ([adbcfc4](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/adbcfc4b4b8aa1c40a9909a6461cb0b06e13399d)), refs [#605](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/605)
+* bound metadata exchange response size ([#603](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/603)) ([0f7f4c4](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/0f7f4c45ebf98920811fbd83a4f4257493f33ab3))
+* remove dependency on deprecated opentelemetry-exporter-gcp-monitoring ([#610](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/610)) ([53b22b3](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/53b22b36ed0afeeeb6998b5c3707b0e04bd46eee)), refs [#609](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/609)
+* require google-auth&gt;=2.63.3 in pyproject.toml ([#604](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/604)) ([69482c3](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/69482c3b4c814d7e510e366c500a0ab9e173fb48))
+* strictly validate instance URI format ([#598](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/598)) ([d1899aa](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/d1899aad277471f4578d74e350b3db52f246b6a3))
+
+
+### Documentation
+
+* document db_credentials scoping for user credentials ([#595](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/595)) ([e490b82](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/e490b82ea6d115ff42955b00ccc010760516b8c2))
+
 ## [1.15.0](https://github.com/GoogleCloudPlatform/alloydb-python-connector/compare/v1.14.1...v1.15.0) (2026-11-10)
 
 
