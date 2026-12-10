@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.16.1](https://github.com/GoogleCloudPlatform/alloydb-python-connector/compare/v1.16.0...v1.16.1) (2026-12-10)
+
+
+### Documentation
+
+* highlight post-quantum key exchange support ([#612](https://github.com/GoogleCloudPlatform/alloydb-python-connector/issues/612)) ([6b30991](https://github.com/GoogleCloudPlatform/alloydb-python-connector/commit/6b309911c58aef6c9416a1d34ad836ab3511fbe8))
+
 ## [1.16.0](https://github.com/GoogleCloudPlatform/alloydb-python-connector/compare/v1.15.0...v1.16.0) (2026-12-10)
 
 
