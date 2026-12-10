@@ -15,7 +15,7 @@
 """Built-in telemetry for the AlloyDB Python Connector.
 
 This module provides an internal metrics collection using OpenTelemetry with a
-Cloud Monitoring exporter. Metrics are exported to the
+Cloud Monitoring exporter of its own. Metrics are exported to the
 alloydb.googleapis.com/client/connector system metric prefix. Presently,
 these metrics aren't public but will be made public in the future.
 
@@ -36,16 +36,17 @@ provider to be attributed correctly.
 Each instance gets a lightweight _MetricRecorder that holds pre-built
 attribute dicts and a reference to the shared instruments. InstanceClient identity
 (project, location, cluster, instance, client_uid) is carried as metric
-attributes on every data point. At export time, the custom exporter moves
+attributes on every data point. At export time, the exporter moves
 these from metric labels to the monitored resource labels on each time
 series so that Cloud Monitoring associates them with the correct
 alloydb.googleapis.com/InstanceClient resource.
 
 Because alloydb.googleapis.com is a Google-owned metric prefix, the
-exporter writes with CreateServiceTimeSeries rather than the
-CreateTimeSeries used by the upstream Cloud Monitoring exporter.
+exporter writes with CreateServiceTimeSeries rather than CreateTimeSeries.
 CreateTimeSeries only accepts custom, workload, and external prefixes and
-would reject every write.
+would reject every write. This is also why the connector does not use
+opentelemetry-exporter-gcp-monitoring, which is deprecated in favor of OTLP:
+neither can write a Google-owned prefix.
 
 The two byte counters are asynchronous (observable) instruments: a socket
 read or write only bumps an integer on its _MetricRecorder, and the
@@ -83,7 +84,6 @@ from typing import Any
 from typing import Optional
 from typing import Union
 import uuid
-import warnings
 
 from google.cloud.alloydbconnector.utils import _DEFAULT_UNIVERSE_DOMAIN
 
@@ -108,7 +108,7 @@ _BYTES_RECEIVED = "bytes_received_count"
 _REFRESH_COUNT = "refresh_count"
 
 # The complete set of metric types this connector is allowed to write. The
-# exporter drops anything else; see _SystemMetricsExporter._batch_write for
+# exporter drops anything else; see _SystemMetricsExporter._to_time_series for
 # why that matters.
 _EXPORTED_METRIC_TYPES = frozenset(
     f"{_METRIC_PREFIX}/{name}"
@@ -181,6 +181,9 @@ _EXPORT_TIMEOUT_MS = 10_000
 # than most of it. TELEMETRY_SHUTDOWN_TIMEOUT_S adds 0.5s of slack on top.
 SHUTDOWN_TIMEOUT_MS = 1_000
 
+# Cloud Monitoring accepts at most this many time series per write.
+_MAX_BATCH_WRITE = 200
+
 
 @dataclass
 class TelemetryAttributes:
@@ -202,15 +205,6 @@ def _version() -> str:
     from google.cloud.alloydbconnector.version import __version__
 
     return __version__
-
-
-class _UnsupportedExporter(Exception):
-    """A dependency no longer has something the exporter overrides need.
-
-    Unlike other startup failures, this one is permanent until the dependency
-    changes, so it is the one worth telling the operator about. The message
-    names the package to change.
-    """
 
 
 class NullTelemetryProvider:
@@ -270,75 +264,83 @@ class _Instruments:
     refresh_count: Any
 
 
-# Upstream instance state the overrides read: _batch_write writes through
-# the client to project_name, and _get_metric_descriptor keys off
-# _prefix and caches into _metric_descriptors. A rename of
-# these slips past the class-level hook check in
-# _system_metrics_exporter_class, because they are only set in the upstream's
-# __init__, so the constructed exporter is checked against this list.
-_EXPORTER_ATTRS = ("client", "project_name", "_prefix", "_metric_descriptors")
-
-# The client method _batch_write calls, checked separately because it lives on
-# the monitoring client rather than the exporter.
-_CLIENT_WRITE_METHOD = "create_service_time_series"
-
-
-# The cache memoizes the class, so every provider in the process subclasses
-# the same object and the imports and hook checks below run once. lru_cache
-# does not memoize exceptions, though: on an unsupported install the guard
-# below re-raises on every call rather than being remembered. That is bounded
-# by _get_telemetry_provider, which caches the resulting
-# NullTelemetryProvider per project, so an unsupported install costs one
-# re-import per project rather than one per dial.
+# The cache memoizes the class, so every provider in the process shares the
+# same object and the imports below run once. lru_cache does not memoize
+# exceptions, though: on a broken install the imports re-raise on every call
+# rather than being remembered. That is bounded by _get_telemetry_provider,
+# which caches the resulting NullTelemetryProvider per project, so a broken
+# install costs one re-import per project rather than one per dial.
 @lru_cache(maxsize=1)
 def _system_metrics_exporter_class() -> Any:
-    """Build the exporter subclass that writes system metrics.
+    """Build the exporter class that writes system metrics.
 
-    The Cloud Monitoring exporter is imported here rather than at module
-    scope so that a missing or broken install degrades to
+    The OTel SDK and Cloud Monitoring types are imported here rather than at
+    module scope so that a missing or broken install degrades to
     NullTelemetryProvider instead of breaking the import. The class itself is
     built once per process rather than once per Connector.
     """
-    from opentelemetry.exporter.cloud_monitoring import MAX_BATCH_WRITE
-    from opentelemetry.exporter.cloud_monitoring import CloudMonitoringMetricsExporter
+    from opentelemetry.sdk.metrics.export import Histogram
+    from opentelemetry.sdk.metrics.export import HistogramDataPoint
+    from opentelemetry.sdk.metrics.export import MetricExporter
     from opentelemetry.sdk.metrics.export import MetricExportResult
     from opentelemetry.sdk.metrics.export import Sum
 
+    from google.api import distribution_pb2
     from google.api import metric_pb2
+    from google.api import monitored_resource_pb2
     from google.cloud.monitoring_v3 import CreateTimeSeriesRequest
+    from google.cloud.monitoring_v3 import Point
+    from google.cloud.monitoring_v3 import TimeInterval
+    from google.cloud.monitoring_v3 import TimeSeries
+    from google.cloud.monitoring_v3 import TypedValue
+    from google.protobuf.timestamp_pb2 import Timestamp
 
-    # This exporter overrides private hooks of the upstream exporter. If a
-    # future release renames them, the overrides would silently stop being
-    # called and metrics would be written in the wrong shape. Fail fast
-    # here instead, so the caller falls back to NullTelemetryProvider.
-    #
-    # The overrides depend on upstream's instance state as well. Those are
-    # not on the class, so _TelemetryProvider checks them against the
-    # constructed exporter; see _EXPORTER_ATTRS.
-    for _hook in ("_batch_write", "_get_metric_descriptor"):
-        if not hasattr(CloudMonitoringMetricsExporter, _hook):
-            raise _UnsupportedExporter(
-                f"cloud monitoring exporter is missing {_hook}. Install a "
-                "supported version of opentelemetry-exporter-gcp-monitoring "
-                "to re-enable them"
+    _CUMULATIVE = metric_pb2.MetricDescriptor.MetricKind.CUMULATIVE
+    _GAUGE = metric_pb2.MetricDescriptor.MetricKind.GAUGE
+
+    def _timestamp(nanos: int) -> Timestamp:
+        ts = Timestamp()
+        ts.FromNanoseconds(nanos)
+        return ts
+
+    def _to_point(kind: Any, data_point: Any) -> Point:
+        if isinstance(data_point, HistogramDataPoint):
+            mean = data_point.sum / data_point.count if data_point.count else 0.0
+            value = TypedValue(
+                distribution_value=distribution_pb2.Distribution(
+                    count=data_point.count,
+                    mean=mean,
+                    bucket_counts=data_point.bucket_counts,
+                    bucket_options=distribution_pb2.Distribution.BucketOptions(
+                        explicit_buckets=distribution_pb2.Distribution.BucketOptions.Explicit(
+                            bounds=data_point.explicit_bounds,
+                        )
+                    ),
+                )
             )
+        elif isinstance(data_point.value, int):
+            value = TypedValue(int64_value=data_point.value)
+        else:
+            value = TypedValue(double_value=data_point.value)
+        # A gauge point is an instant; a cumulative one covers the span
+        # since the instrument started.
+        if kind == _CUMULATIVE:
+            interval = TimeInterval(
+                start_time=_timestamp(data_point.start_time_unix_nano),
+                end_time=_timestamp(data_point.time_unix_nano),
+            )
+        else:
+            interval = TimeInterval(end_time=_timestamp(data_point.time_unix_nano))
+        return Point(interval=interval, value=value)
 
-    class _SystemMetricsExporter(CloudMonitoringMetricsExporter):
-        """Exporter that extracts instance labels from metric attributes
-        and sets them as monitored resource labels on each time series."""
+    class _SystemMetricsExporter(MetricExporter):
+        """Exporter that writes this module's metrics as system metrics.
 
-        # Set by _batch_write, consumed by export. The upstream export()
-        # catches write failures itself, so they cannot be observed by
-        # wrapping super().export() in a try block.
-        _write_error: Optional[BaseException] = None
-        # Deadline for to write RPC, derived from the budget the metric
-        # reader gives each export.
-        _write_timeout_s: Optional[float] = None
-        # Ceiling on that deadline, tightened by _TelemetryProvider.shutdown.
-        # The metric reader hands the *export interval* to the final export
-        # rather than the shutdown deadline, so the budget close() allows has
-        # to be applied here.
-        _max_write_timeout_s: Optional[float] = None
+        Each time series carries the instance labels on its monitored
+        resource rather than on the metric, and is written with
+        CreateServiceTimeSeries.
+        """
+
         # Set by _TelemetryProvider.shutdown for the final export, which is
         # best effort: Cloud Monitoring rejects a point written sooner than
         # the metric's sampling period after the previous one, so a flush
@@ -346,8 +348,21 @@ def _system_metrics_exporter_class() -> Any:
         # FAILED_PRECONDITION. Nothing can act on that, so it is not logged.
         _best_effort: bool = False
 
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
+        def __init__(
+            self,
+            project_id: str,
+            client: Any,
+            max_write_timeout_s: float = _EXPORT_TIMEOUT_MS / 1000,
+        ) -> None:
+            super().__init__()
+            self.client = client
+            self.project_name = client.common_project_path(project_id)
+            # Ceiling on the write deadline, applied to every export and
+            # tightened by _TelemetryProvider.shutdown. The metric reader
+            # hands the *export interval* to its final export rather than
+            # the shutdown deadline, so without a ceiling any export could
+            # sit in a 60s-deadline write.
+            self._max_write_timeout_s = max_write_timeout_s
             # Changed by the export thread, read by shutdown on another.
             self._export_lock = threading.Lock()
             self._exports_in_flight = 0
@@ -364,142 +379,116 @@ def _system_metrics_exporter_class() -> Any:
             timeout_millis: float = _EXPORT_TIMEOUT_MS,
             **kwargs: Any,
         ) -> Any:
-            self._write_error = None
-            # Upstream leaves timeout_millis unused (it carries its own TODO
-            # to pass it down) and create_service_time_series has no default
-            # deadline, so the export budget is only honored if the RPC gets
-            # it from here. Without it, a stalled write blocks shutdown well
-            # past the budget Connector.close() allows.
-            budget_s = max(timeout_millis, 0) / 1000
-            if self._max_write_timeout_s is not None:
-                budget_s = min(budget_s, self._max_write_timeout_s)
-            self._write_timeout_s = budget_s
+            # create_service_time_series has no default deadline, so the
+            # export budget is only honored if the RPC gets it from here.
+            # Without it, a stalled write blocks shutdown well past the
+            # budget Connector.close() allows.
+            budget_s = min(max(timeout_millis, 0) / 1000, self._max_write_timeout_s)
             # Counted across the whole export, not just the write: shutdown
             # can stop waiting before conversion reaches the write.
             with self._export_lock:
                 self._exports_in_flight += 1
             try:
-                result = super().export(metrics_data, timeout_millis, **kwargs)
+                series = [
+                    ts
+                    for rm in metrics_data.resource_metrics
+                    for sm in rm.scope_metrics
+                    for metric in sm.metrics
+                    for ts in self._to_time_series(metric)
+                ]
+                self._write(series, budget_s)
             except Exception as e:
-                # Failures upstream does not catch itself, e.g. while
-                # converting data points into time series.
+                # Debug rather than error: a missing IAM permission would
+                # otherwise report an ERROR every export interval for the
+                # life of the process.
                 if not self._best_effort:
                     logger.debug(f"Built-in metrics export failed: {e}")
                 return MetricExportResult.FAILURE
             finally:
                 with self._export_lock:
                     self._exports_in_flight -= 1
-            if self._write_error is not None:
-                # The write failed. Upstream would have reported this with
-                # logger.error on a logger this library does not own, so
-                # _batch_write hands the error over instead of raising.
-                if not self._best_effort:
-                    logger.debug(f"Built-in metrics export failed: {self._write_error}")
-                self._write_error = None
-                return MetricExportResult.FAILURE
-            return result
+            return MetricExportResult.SUCCESS
 
-        def _batch_write(self, series: Any) -> None:
+        def _to_time_series(self, metric: Any) -> list[TimeSeries]:
+            metric_type = f"{_METRIC_PREFIX}/{metric.name}"
             # Drop anything this connector did not define. With
             # OTEL_PYTHON_SDK_INTERNAL_METRICS_ENABLED set (a global the
             # application may set for itself), the SDK's self-observability
             # instruments arrive here under this exporter's prefix, and one
             # undefined type under a Google-owned prefix fails the whole
             # batch.
-            #
-            # _get_metric_descriptor already drops these upstream of here.
-            # This is the backstop for a series that reaches the write by
-            # some other path.
-            series = [ts for ts in series if ts.metric.type in _EXPORTED_METRIC_TYPES]
-            if not series:
-                return
-            # Because all instances share a single MeterProvider,
-            # instance identity (project, location, cluster, instance,
-            # client_uid) arrives here as metric labels rather than
-            # resource labels. We pop them from metric labels and set
-            # them as the monitored resource labels so Cloud Monitoring
-            # associates each time series with the correct
-            # InstanceClient resource.
-            for ts in series:
-                ts.resource.type = _MONITORED_RESOURCE
-                ts.resource.labels.clear()
-                for key in _RESOURCE_LABEL_KEYS:
-                    val = ts.metric.labels.pop(key, None)
-                    if val is not None:
-                        ts.resource.labels[key] = val
-            # Deliberately not super()._batch_write(), which calls
-            # CreateTimeSeries. That RPC only accepts custom, workload,
-            # and external metric prefixes and rejects the Google-owned
-            # alloydb.googleapis.com prefix these metrics use. Matches
-            # WithCreateServiceTimeSeries() in the Go connector.
+            if metric_type not in _EXPORTED_METRIC_TYPES:
+                return []
+            data = metric.data
+            if isinstance(data, Sum):
+                # An up-down counter's running total is a gauge, not a
+                # cumulative count.
+                kind = _CUMULATIVE if data.is_monotonic else _GAUGE
+            elif isinstance(data, Histogram):
+                kind = _CUMULATIVE
+            else:
+                # Nothing this module records.
+                return []
+            series = []
+            for data_point in data.data_points:
+                labels = {k: str(v) for k, v in (data_point.attributes or {}).items()}
+                # Because all instances share a single MeterProvider,
+                # instance identity (project, location, cluster, instance,
+                # client_uid) arrives here as metric labels rather than
+                # resource labels. Move them to the monitored resource so
+                # Cloud Monitoring associates each time series with the
+                # correct InstanceClient resource.
+                resource_labels = {
+                    key: labels.pop(key)
+                    for key in _RESOURCE_LABEL_KEYS
+                    if key in labels
+                }
+                series.append(
+                    TimeSeries(
+                        metric=metric_pb2.Metric(type=metric_type, labels=labels),
+                        resource=monitored_resource_pb2.MonitoredResource(
+                            type=_MONITORED_RESOURCE, labels=resource_labels
+                        ),
+                        metric_kind=kind,
+                        unit=metric.unit or "",
+                        points=[_to_point(kind, data_point)],
+                    )
+                )
+            return series
+
+        def _write(self, series: list[TimeSeries], budget_s: float) -> None:
+            # CreateServiceTimeSeries rather than CreateTimeSeries, which only
+            # accepts custom, workload, and external metric prefixes and
+            # rejects the Google-owned alloydb.googleapis.com prefix these
+            # metrics use. Matches WithCreateServiceTimeSeries() in the Go
+            # connector.
             #
             # One deadline for the whole export rather than one per chunk.
-            # Past MAX_BATCH_WRITE series -- six metrics times ~34 instances
+            # Past _MAX_BATCH_WRITE series -- six metrics times ~34 instances
             # in a single project -- this loop issues more than one RPC, and
             # giving each the full budget would let a write that is supposed
             # to be bounded by SHUTDOWN_TIMEOUT_MS take a multiple of it.
-            budget_s = self._write_timeout_s
-            deadline = None if budget_s is None else monotonic() + budget_s
-            write_ind = 0
-            try:
-                while write_ind < len(series):
-                    timeout_s = None
-                    if deadline is not None:
-                        timeout_s = deadline - monotonic()
-                        if timeout_s <= 0:
-                            raise TimeoutError(
-                                "ran out of time writing built-in metrics after "
-                                f"{write_ind} of {len(series)} time series"
-                            )
-                    self.client.create_service_time_series(
-                        CreateTimeSeriesRequest(
-                            name=self.project_name,
-                            time_series=series[write_ind : write_ind + MAX_BATCH_WRITE],
-                        ),
-                        timeout=timeout_s,
+            deadline = monotonic() + budget_s
+            for start in range(0, len(series), _MAX_BATCH_WRITE):
+                timeout_s = deadline - monotonic()
+                if timeout_s <= 0:
+                    raise TimeoutError(
+                        "ran out of time writing built-in metrics after "
+                        f"{start} of {len(series)} time series"
                     )
-                    write_ind += MAX_BATCH_WRITE
-            except Exception as e:
-                # Report the failure through export() rather than raising:
-                # upstream catches anything raised here and logs it with
-                # logger.error on the exporter's own logger, which would
-                # turn a missing IAM permission into an ERROR and a stack
-                # trace every export interval.
-                self._write_error = e
-
-        def _get_metric_descriptor(self, metric: Any) -> Any:
-            descriptor_type = f"{self._prefix}/{metric.name}"
-            # Drop anything this connector did not define, here rather than
-            # in _batch_write: returning None makes upstream skip the metric
-            # before it converts a single data point. Upstream derives the
-            # point's time interval from the metric kind this method
-            # returns, and a foreign instrument whose kind is guessed wrong
-            # -- a Gauge, whose data points carry no start time -- raises
-            # during that conversion and fails the *whole* export, taking
-            # every real metric with it. Guessing is unavoidable: the kinds
-            # below cover only what this module records.
-            if descriptor_type not in _EXPORTED_METRIC_TYPES:
-                return None
-            if descriptor_type in self._metric_descriptors:
-                return self._metric_descriptors[descriptor_type]
-
-            data = metric.data
-            if isinstance(data, Sum):
-                metric_kind = (
-                    metric_pb2.MetricDescriptor.MetricKind.CUMULATIVE
-                    if data.is_monotonic
-                    else metric_pb2.MetricDescriptor.MetricKind.GAUGE
+                self.client.create_service_time_series(
+                    CreateTimeSeriesRequest(
+                        name=self.project_name,
+                        time_series=series[start : start + _MAX_BATCH_WRITE],
+                    ),
+                    timeout=timeout_s,
                 )
-            else:
-                metric_kind = metric_pb2.MetricDescriptor.MetricKind.CUMULATIVE
 
-            descriptor = metric_pb2.MetricDescriptor(
-                type=descriptor_type,
-                metric_kind=metric_kind,
-                unit=metric.unit or "",
-            )
-            self._metric_descriptors[descriptor_type] = descriptor
-            return descriptor
+        def force_flush(self, timeout_millis: float = 10_000) -> bool:
+            return True
+
+        def shutdown(self, timeout_millis: float = 30_000, **kwargs: Any) -> None:
+            pass
 
     return _SystemMetricsExporter
 
@@ -536,54 +525,18 @@ class _TelemetryProvider:
         self._atexit_handler: Optional[Any] = None
 
         # Carried for parity with the Go connector, where the exporter reads
-        # gcp.resource_type to pick the monitored resource. The Python
-        # exporter ignores it -- it maps from cloud.platform -- and
-        # _batch_write overwrites ts.resource wholesale anyway, so this
+        # gcp.resource_type to pick the monitored resource. The exporter here
+        # sets the monitored resource on every time series itself, so this
         # attribute has no effect on what is written.
         #
         # Not Resource.create(), which reads the application's OTel env vars
         # and can run resource detectors that call the metadata server.
         resource = Resource(attributes={_RESOURCE_TYPE_KEY: _MONITORED_RESOURCE})
 
-        # Upstream marks CloudMonitoringMetricsExporter @deprecated as of
-        # 1.13, which warns both when it is subclassed (the first call below
-        # builds the class) and when it is instantiated. Its replacement is
-        # the OTLP exporter, which cannot write a Google-owned metric prefix
-        # at all, so there is nothing to migrate to for system metrics and
-        # the warning is not actionable by anyone downstream. Swallow it at
-        # this one site rather than let it land in every consumer's test
-        # output -- and, under -W error, abort the exporter and silently
-        # disable metrics. A release that removes the class outright raises
-        # ImportError from _system_metrics_exporter_class and falls back like
-        # any other startup failure.
-        #
-        # catch_warnings is briefly process-global; the window is one class
-        # build and one construction, both done once per process.
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            exporter = _system_metrics_exporter_class()(
-                project_id=project_id,
-                client=monitoring_client,
-                prefix=_METRIC_PREFIX,
-            )
-        for attr in _EXPORTER_ATTRS:
-            if not hasattr(exporter, attr):
-                raise _UnsupportedExporter(
-                    f"cloud monitoring exporter is missing {attr}. Install a "
-                    "supported version of opentelemetry-exporter-gcp-monitoring "
-                    "to re-enable them"
-                )
-        if not hasattr(exporter.client, _CLIENT_WRITE_METHOD):
-            raise _UnsupportedExporter(
-                f"monitoring client is missing {_CLIENT_WRITE_METHOD}. "
-                "Upgrade google-cloud-monitoring to re-enable them"
-            )
-
-        # Cap every write, not just the one on shutdown. The metric reader
-        # hands the *export interval* to its final export, so without a
-        # ceiling set here any export could sit in a 60s-deadline write.
-        # _TelemetryProvider.shutdown only tightens this.
-        exporter._max_write_timeout_s = _EXPORT_TIMEOUT_MS / 1000
+        exporter = _system_metrics_exporter_class()(
+            project_id=project_id,
+            client=monitoring_client,
+        )
 
         # Constructing the reader starts its export thread, so everything
         # after this point runs under a try: new_telemetry_provider turns a
@@ -730,7 +683,7 @@ class _MetricRecorder:
     Created by _TelemetryProvider.create_metric_recorder. Holds pre-built
     attribute dicts that include both metric attributes (connector_type, etc.)
     and resource-identifying labels (project, location, cluster, instance,
-    client_uid). The exporter's _batch_write moves the resource labels
+    client_uid). The exporter's _to_time_series moves the resource labels
     from metric labels to the monitored resource on each time series.
 
     Hot-path methods (record_bytes_rx, record_bytes_tx) only take a
@@ -1066,14 +1019,6 @@ def new_telemetry_provider(
             version=version,
             monitoring_client=monitoring_client,
         )
-    except _UnsupportedExporter as e:
-        # Warn rather than debug: the dependency range is open, so an
-        # incompatible release can reach users before it reaches CI, and
-        # falling back quietly would drop every metric with no signal.
-        # Bounded by _get_telemetry_provider, which caches the resulting
-        # NullTelemetryProvider, so this is once per project, not per dial.
-        logger.warning(f"Disabling built-in metrics: {e}.")
-        return NullTelemetryProvider()
     except Exception as e:
         logger.debug(f"Built-in metrics exporter failed to initialize: {e}")
         return NullTelemetryProvider()

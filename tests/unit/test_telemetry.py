@@ -21,15 +21,12 @@ import time
 from typing import Any
 from unittest.mock import MagicMock
 from unittest.mock import patch
-import warnings
 
-from opentelemetry.exporter.cloud_monitoring import CloudMonitoringMetricsExporter
 from opentelemetry.sdk.metrics.export import MetricsData
 import pytest
 
-from google.cloud.alloydbconnector.telemetry import _CLIENT_WRITE_METHOD
+from google.api import metric_pb2
 from google.cloud.alloydbconnector.telemetry import _EXPORT_TIMEOUT_MS
-from google.cloud.alloydbconnector.telemetry import _EXPORTER_ATTRS
 from google.cloud.alloydbconnector.telemetry import _MONITORED_RESOURCE
 from google.cloud.alloydbconnector.telemetry import _RESOURCE_TYPE_KEY
 from google.cloud.alloydbconnector.telemetry import DIAL_SUCCESS
@@ -186,6 +183,38 @@ class TestNewTelemetryProvider:
         # Should gracefully fall back to NullTelemetryProvider
         assert isinstance(provider, NullTelemetryProvider)
 
+    def test_failed_init_does_not_leak_the_export_thread(self) -> None:
+        """Constructing the reader starts a thread. A provider that fails
+        to build afterwards is discarded, so nothing would ever shut that
+        thread down."""
+        client = MagicMock()
+        client.common_project_path.return_value = "projects/proj"
+        before = {t.name for t in threading.enumerate()}
+
+        with patch.object(_Instruments, "__init__", side_effect=RuntimeError("boom")):
+            provider = new_telemetry_provider(
+                enabled=True,
+                project_id="proj",
+                client_uid="uid",
+                version="1.0.0",
+                monitoring_client=client,
+            )
+
+        assert isinstance(provider, NullTelemetryProvider)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            leaked = [
+                t
+                for t in threading.enumerate()
+                if t.name not in before and "PeriodicExportingMetricReader" in t.name
+            ]
+            if not leaked:
+                break
+            time.sleep(0.01)
+        assert not leaked, (
+            f"the reader's export thread outlived the failed init: {leaked}"
+        )
+
 
 class TestTelemetryProviderExport:
     """End-to-end checks on what the exporter puts on the wire.
@@ -301,11 +330,10 @@ class TestTelemetryProviderExport:
         mr.record_dial_count(TelemetryAttributes(dial_status=DIAL_SUCCESS))
         provider.shutdown()  # must not raise
 
-    def test_write_failure_is_reported_on_this_library_s_logger(self) -> None:
-        """The upstream exporter reports write failures with logger.error and
-        a stack trace on a logger this library does not own. A missing IAM
-        permission would otherwise produce an ERROR every export interval for
-        the life of the process."""
+    def test_write_failure_is_reported_at_debug(self) -> None:
+        """A missing IAM permission fails every write. Reporting it above
+        debug would produce a log line every export interval for the life of
+        the process."""
         provider, client, _ = self._provider_and_client()
         client.create_service_time_series.side_effect = Exception("permission denied")
         mr = provider.create_metric_recorder(
@@ -314,18 +342,14 @@ class TestTelemetryProviderExport:
         mr.record_dial_count(TelemetryAttributes(dial_status=DIAL_SUCCESS))
         try:
             with _captured_logs("google.cloud.alloydbconnector.telemetry") as ours:
-                with _captured_logs(
-                    "opentelemetry.exporter.cloud_monitoring"
-                ) as theirs:
-                    # A periodic export; the final one on shutdown is silent.
-                    provider._provider.force_flush()
+                # A periodic export; the final one on shutdown is silent.
+                provider._provider.force_flush()
         finally:
             provider.shutdown()
 
-        assert [r.levelname for r in theirs] == []
-        assert [r for r in ours if "permission denied" in r.getMessage()], (
-            "the write failure was not reported on this library's logger"
-        )
+        reported = [r for r in ours if "permission denied" in r.getMessage()]
+        assert reported, "the write failure was not reported"
+        assert all(r.levelno == logging.DEBUG for r in reported)
 
     def test_final_export_is_attempted_but_its_failure_is_silent(self) -> None:
         """The flush on shutdown is best effort. Cloud Monitoring rejects a
@@ -342,24 +366,22 @@ class TestTelemetryProviderExport:
         )
         mr.record_dial_count(TelemetryAttributes(dial_status=DIAL_SUCCESS))
         with _captured_logs("google.cloud.alloydbconnector.telemetry") as ours:
-            with _captured_logs("opentelemetry.exporter.cloud_monitoring") as theirs:
-                provider.shutdown()  # must not raise
+            provider.shutdown()  # must not raise
 
         assert client.create_service_time_series.called
         assert [r.getMessage() for r in ours] == []
-        assert [r.getMessage() for r in theirs] == []
 
     def test_conversion_failure_is_swallowed(self) -> None:
-        """Failures upstream does not catch itself must not escape the
-        background export thread either."""
+        """Failures converting data points into time series must not escape
+        the background export thread either."""
         provider, _, _ = self._provider_and_client()
         mr = provider.create_metric_recorder(
             "my-proj", "us-central1", "my-cluster", "my-inst"
         )
         mr.record_dial_count(TelemetryAttributes(dial_status=DIAL_SUCCESS))
         with patch.object(
-            CloudMonitoringMetricsExporter,
-            "export",
+            provider._exporter,
+            "_to_time_series",
             side_effect=Exception("cannot convert data point"),
         ):
             try:
@@ -372,9 +394,9 @@ class TestTelemetryProviderExport:
         assert [r for r in ours if "cannot convert data point" in r.getMessage()]
 
     def test_write_rpc_gets_a_deadline(self) -> None:
-        """CreateServiceTimeSeries has no default deadline and the upstream
-        exporter does not pass its export budget down, so a stalled write
-        would block shutdown indefinitely."""
+        """CreateServiceTimeSeries has no default deadline, so without the
+        export budget passed down, a stalled write would block shutdown
+        indefinitely."""
         provider, _, writes = self._provider_and_client()
         mr = provider.create_metric_recorder(
             "my-proj", "us-central1", "my-cluster", "my-inst"
@@ -389,21 +411,31 @@ class TestTelemetryProviderExport:
         """The reader hands the export interval, not the shutdown deadline,
         to its final export, so a periodic export must carry a ceiling of its
         own and not wait out a 60s write."""
-        provider, _, _ = self._provider_and_client()
-        assert provider._exporter._max_write_timeout_s == _EXPORT_TIMEOUT_MS / 1000
+        provider, _, writes = self._provider_and_client()
+        mr = provider.create_metric_recorder(
+            "my-proj", "us-central1", "my-cluster", "my-inst"
+        )
+        mr.record_dial_count(TelemetryAttributes(dial_status=DIAL_SUCCESS))
+        exporter = provider._exporter
+        collected: list[MetricsData] = []
+        with patch.object(
+            exporter, "export", side_effect=lambda data, **kw: collected.append(data)
+        ):
+            provider._provider.force_flush()
         try:
             # What the reader does on its final collect: hand export() the
             # export *interval* as the budget. The ceiling has to bring that
             # back down before it reaches the write.
-            provider._exporter.export(
-                MetricsData(resource_metrics=[]), timeout_millis=60_000
-            )
-            assert provider._exporter._write_timeout_s == _EXPORT_TIMEOUT_MS / 1000
+            (metrics_data,) = collected
+            exporter.export(metrics_data, timeout_millis=60_000)
         finally:
             provider.shutdown()
 
+        timeout = writes[0][2]["timeout"]
+        assert 0 < timeout <= _EXPORT_TIMEOUT_MS / 1000
+
     def test_one_deadline_covers_every_chunk(self) -> None:
-        """Cloud Monitoring takes at most MAX_BATCH_WRITE series per call, so
+        """Cloud Monitoring takes at most _MAX_BATCH_WRITE series per call, so
         a large project writes in several. Handing each the full budget would
         let a flush bounded by SHUTDOWN_TIMEOUT_MS take a multiple of it."""
         provider, client, writes = self._provider_and_client()
@@ -430,20 +462,56 @@ class TestTelemetryProviderExport:
         )
         assert max(timeouts) <= SHUTDOWN_TIMEOUT_MS / 1000
 
-    def test_does_not_mutate_third_party_logger(self) -> None:
-        """Squelching the exporter's own logger would hide export failures
-        from every other user of that library in the process."""
-        exporter_logger = logging.getLogger("opentelemetry.exporter.cloud_monitoring")
-        before = exporter_logger.level
-        # Pin a known starting level so the assertion does not depend on what
-        # an earlier test in this process left behind.
-        exporter_logger.setLevel(logging.NOTSET)
-        try:
-            provider, _, _ = self._provider_and_client()
-            provider.shutdown()
-            assert exporter_logger.level == logging.NOTSET
-        finally:
-            exporter_logger.setLevel(before)
+    def test_dial_latency_is_a_distribution(self) -> None:
+        provider, _, writes = self._provider_and_client()
+        mr = provider.create_metric_recorder(
+            "my-proj", "us-central1", "my-cluster", "my-inst"
+        )
+        mr.record_dial_latency(10.0)
+        mr.record_dial_latency(30.0)
+        provider.shutdown()
+
+        ((_, request, _),) = writes
+        (series,) = request.time_series
+        assert series.metric.type == (
+            "alloydb.googleapis.com/client/connector/dial_latencies"
+        )
+        assert series.metric_kind == metric_pb2.MetricDescriptor.MetricKind.CUMULATIVE
+        assert series.unit == "ms"
+        (point,) = series.points
+        dist = point.value.distribution_value
+        assert dist.count == 2
+        assert dist.mean == 20.0
+        bounds = list(dist.bucket_options.explicit_buckets.bounds)
+        assert bounds, "expected explicit bucket bounds"
+        assert len(dist.bucket_counts) == len(bounds) + 1
+        assert sum(dist.bucket_counts) == 2
+        # Cumulative points span the time since the instrument started.
+        assert point.interval.start_time
+        assert point.interval.start_time <= point.interval.end_time
+
+    def test_open_connections_is_a_gauge(self) -> None:
+        """An up-down counter reports a running total that can fall, which
+        Cloud Monitoring models as a gauge rather than a cumulative count."""
+        provider, _, writes = self._provider_and_client()
+        mr = provider.create_metric_recorder(
+            "my-proj", "us-central1", "my-cluster", "my-inst"
+        )
+        mr.record_open_connection(TelemetryAttributes())
+        mr.record_open_connection(TelemetryAttributes())
+        mr.record_closed_connection(TelemetryAttributes())
+        provider.shutdown()
+
+        ((_, request, _),) = writes
+        (series,) = request.time_series
+        assert series.metric.type == (
+            "alloydb.googleapis.com/client/connector/open_connections"
+        )
+        assert series.metric_kind == metric_pb2.MetricDescriptor.MetricKind.GAUGE
+        (point,) = series.points
+        assert point.value.int64_value == 1
+        # A gauge point is an instant, with no start time.
+        assert not point.interval.start_time
 
     def test_shutdown_is_bounded(self) -> None:
         """close() bounds only the telemetry flush, so the final export must
@@ -455,9 +523,21 @@ class TestTelemetryProviderExport:
         assert kwargs["timeout_millis"] <= 3_000
 
     def test_exporter_class_is_built_once(self) -> None:
-        """The subclass is shared process-wide rather than rebuilt for every
+        """The class is shared process-wide rather than rebuilt for every
         Connector."""
         assert _system_metrics_exporter_class() is _system_metrics_exporter_class()
+
+    def test_the_installed_client_has_the_write_method(self) -> None:
+        """CI canary: google-cloud-monitoring has no upper bound, and every
+        other test writes through a MagicMock that would accept any method
+        name."""
+        # Import from the defining module: conftest's no_monitoring_client
+        # replaces the package-level name with a stub.
+        from google.cloud.monitoring_v3.services.metric_service import (
+            MetricServiceClient,
+        )
+
+        assert hasattr(MetricServiceClient, "create_service_time_series")
 
 
 class TestForeignMetricsAreNotExported:
@@ -561,14 +641,14 @@ class TestForeignMetricsAreNotExported:
                 }
 
     def test_a_foreign_gauge_does_not_sink_the_export(self) -> None:
-        """Foreign metrics must be dropped before upstream converts their
-        data points, not after.
+        """Foreign metrics must be dropped before their data points are
+        converted, not after.
 
-        Upstream builds a point's time interval from the metric kind
-        _get_metric_descriptor returns, and that method can only guess at a
-        kind it does not define. Guessing CUMULATIVE for a gauge -- whose
-        data points carry no start time -- raises during the conversion,
-        which fails the entire export and takes every real metric with it.
+        A point's time interval is built from its metric kind, and the
+        exporter can only guess at a kind it does not define. Guessing
+        CUMULATIVE for a gauge -- whose data points carry no start time --
+        would raise during the conversion, which fails the entire export
+        and takes every real metric with it.
         """
         provider, _, writes = TestTelemetryProviderExport._provider_and_client()
         mr = provider.create_metric_recorder(
@@ -642,185 +722,6 @@ class TestObservableByteCounters:
             ts.metric.type for _, request, _ in writes for ts in request.time_series
         }
         assert not [t for t in written if "bytes_" in t]
-
-
-class TestExporterCompatibilityGuard:
-    """The exporter subclass overrides upstream private hooks and reads
-    upstream private state. If a release renames any of it, the overrides
-    stop doing their job silently -- so fail closed to
-    NullTelemetryProvider instead."""
-
-    def test_missing_hook_falls_back_to_null(self) -> None:
-        """An upstream release that renamed _batch_write would leave the
-        override uncalled and every metric written with CreateTimeSeries
-        under a prefix that rejects it."""
-        _system_metrics_exporter_class.cache_clear()
-        try:
-            with patch(
-                "opentelemetry.exporter.cloud_monitoring"
-                ".CloudMonitoringMetricsExporter",
-                _RenamedHookExporter,
-            ):
-                provider = new_telemetry_provider(
-                    enabled=True,
-                    project_id="proj",
-                    client_uid="uid",
-                    version="1.0.0",
-                    monitoring_client=MagicMock(),
-                )
-            assert isinstance(provider, NullTelemetryProvider)
-        finally:
-            # The class is cached process-wide; do not leave the stand-in
-            # behind for the tests that follow.
-            _system_metrics_exporter_class.cache_clear()
-
-    def test_missing_instance_attribute_falls_back_to_null(self) -> None:
-        """_prefix and friends are only set in upstream's __init__, so the
-        class-level hook check cannot see them."""
-        client = MagicMock()
-        client.common_project_path.return_value = "projects/proj"
-        with patch(
-            "google.cloud.alloydbconnector.telemetry._EXPORTER_ATTRS",
-            ("_prefix", "a_renamed_attribute"),
-        ):
-            provider = new_telemetry_provider(
-                enabled=True,
-                project_id="proj",
-                client_uid="uid",
-                version="1.0.0",
-                monitoring_client=client,
-            )
-        assert isinstance(provider, NullTelemetryProvider)
-
-    def test_the_guarded_attributes_exist_on_the_installed_exporter(self) -> None:
-        """The guard is only worth having if it names real attributes: a
-        typo in _EXPORTER_ATTRS would fail every provider closed."""
-        client = MagicMock()
-        client.common_project_path.return_value = "projects/proj"
-        exporter = _system_metrics_exporter_class()(
-            project_id="proj", client=client, prefix="alloydb.googleapis.com"
-        )
-        for attr in _EXPORTER_ATTRS:
-            assert hasattr(exporter, attr), attr
-
-    def test_missing_client_write_method_falls_back_to_null(self) -> None:
-        client = MagicMock(spec=["common_project_path", "close"])
-        client.common_project_path.return_value = "projects/proj"
-        provider = new_telemetry_provider(
-            enabled=True,
-            project_id="proj",
-            client_uid="uid",
-            version="1.0.0",
-            monitoring_client=client,
-        )
-        assert isinstance(provider, NullTelemetryProvider)
-
-    def test_the_installed_client_has_the_write_method(self) -> None:
-        """CI canary: google-cloud-monitoring has no upper bound."""
-        # Import from the defining module: conftest's no_monitoring_client
-        # replaces the package-level name with a stub.
-        from google.cloud.monitoring_v3.services.metric_service import (
-            MetricServiceClient,
-        )
-
-        assert hasattr(MetricServiceClient, _CLIENT_WRITE_METHOD)
-
-    def test_the_installed_exporter_is_supported(self) -> None:
-        """The CI canary for this dependency.
-
-        pyproject.toml puts no upper bound on the exporter, so every CI run
-        resolves to whatever the newest release is. This is what turns a
-        breaking one into a red build: it fails if the hooks, the private
-        instance state, or the upstream deprecation stop lining up, instead of
-        leaving users to notice that metrics quietly stopped arriving.
-        """
-        client = MagicMock()
-        client.common_project_path.return_value = "projects/proj"
-        # Clear the cache so the subclass is rebuilt here, inside the window
-        # the assertions cover, rather than reused from an earlier test.
-        _system_metrics_exporter_class.cache_clear()
-        try:
-            with _captured_logs("google.cloud.alloydbconnector.telemetry") as ours:
-                provider = new_telemetry_provider(
-                    enabled=True,
-                    project_id="proj",
-                    client_uid="uid",
-                    version="1.0.0",
-                    monitoring_client=client,
-                )
-            assert isinstance(provider, _TelemetryProvider), (
-                "the installed opentelemetry-exporter-gcp-monitoring is not "
-                "usable by this connector: " + "; ".join(r.getMessage() for r in ours)
-            )
-            assert [r.getMessage() for r in ours if r.levelno >= logging.WARNING] == []
-            provider.shutdown()
-        finally:
-            _system_metrics_exporter_class.cache_clear()
-
-    def test_upstream_deprecation_does_not_reach_consumers(self) -> None:
-        """Upstream marks the exporter @deprecated as of 1.13 and points at
-        the OTLP exporter, which cannot write a Google-owned prefix at all.
-        The warning is not actionable downstream, and under -W error it would
-        abort the exporter and disable metrics outright."""
-        client = MagicMock()
-        client.common_project_path.return_value = "projects/proj"
-        # Clear the cache so that subclassing the deprecated exporter, which
-        # warns on its own, happens inside the assertion window too.
-        _system_metrics_exporter_class.cache_clear()
-        try:
-            with warnings.catch_warnings(record=True) as seen:
-                warnings.simplefilter("error", DeprecationWarning)
-                provider = new_telemetry_provider(
-                    enabled=True,
-                    project_id="proj",
-                    client_uid="uid",
-                    version="1.0.0",
-                    monitoring_client=client,
-                )
-            assert isinstance(provider, _TelemetryProvider)
-            assert [str(w.message) for w in seen] == []
-            provider.shutdown()
-        finally:
-            _system_metrics_exporter_class.cache_clear()
-
-    def test_failed_init_does_not_leak_the_export_thread(self) -> None:
-        """Constructing the reader starts a thread. A provider that fails
-        to build afterwards is discarded, so nothing would ever shut that
-        thread down."""
-        client = MagicMock()
-        client.common_project_path.return_value = "projects/proj"
-        before = {t.name for t in threading.enumerate()}
-
-        with patch.object(_Instruments, "__init__", side_effect=RuntimeError("boom")):
-            provider = new_telemetry_provider(
-                enabled=True,
-                project_id="proj",
-                client_uid="uid",
-                version="1.0.0",
-                monitoring_client=client,
-            )
-
-        assert isinstance(provider, NullTelemetryProvider)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            leaked = [
-                t
-                for t in threading.enumerate()
-                if t.name not in before and "PeriodicExportingMetricReader" in t.name
-            ]
-            if not leaked:
-                break
-            time.sleep(0.01)
-        assert not leaked, (
-            f"the reader's export thread outlived the failed init: {leaked}"
-        )
-
-
-class _RenamedHookExporter:
-    """Stands in for an upstream release that renamed a private hook."""
-
-    def __init__(self, *args, **kwargs) -> None:
-        pass
 
 
 class TestTelemetryShutdown:
@@ -1036,14 +937,14 @@ class TestInFlightWritesAreReported:
     ) -> None:
         started, release = threading.Event(), threading.Event()
         provider = _provider(_fake_monitoring_client([]))
-        convert = provider._exporter._get_metric_descriptor
+        convert = provider._exporter._to_time_series
 
         def hang(metric: Any) -> Any:
             started.set()
             release.wait(30)
             return convert(metric)
 
-        provider._exporter._get_metric_descriptor = hang
+        provider._exporter._to_time_series = hang  # type: ignore[method-assign]
         self._assert_stall_is_reported(provider, started, release)
 
 
