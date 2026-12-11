@@ -23,3 +23,7 @@ class IPTypeNotFoundError(Exception):
 
 class ClosedConnectorError(Exception):
     pass
+
+
+class DnsResolutionError(Exception):
+    pass

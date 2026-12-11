@@ -48,6 +48,7 @@ platforms. Dependencies are managed with `uv`.
 | `.../instance.py`, `lazy.py`, `static.py` | Connection-info caches. `instance.py` (`RefreshAheadCache`) refreshes in the background, `lazy.py` (`LazyRefreshCache`) refreshes on demand, and `static.py` (`StaticConnectionInfoCache`) supplies pre-loaded data without refreshing it. |
 | `.../client.py` | `AlloyDBClient`: AlloyDB Admin API calls for instance metadata and client certificates. |
 | `.../connection_info.py` | `ConnectionInfo`: cert chain, CA cert, private key, IP addresses and expiration; builds the cached TLS 1.3 `SSLContext` and selects the IP by type. |
+| `.../resolver.py`, `dns_watcher.py` | Instance resolution. `DefaultResolver` accepts instance URIs; `DnsResolver` also resolves a DNS name (e.g. a write endpoint) to the instance URI in its TXT record and checks it against `dns_allowed_targets`. `DnsWatcher` re-resolves each DNS name periodically and closes the connections to an instance that the name no longer points to. |
 | `.../refresh_utils.py`, `rate_limiter.py` | Refresh scheduling and validation; `AsyncRateLimiter` for the refresh-ahead cache. |
 | `.../pg8000.py`, `asyncpg.py`, `psycopg.py` | Per-driver connection helpers that take the established socket. |
 | `.../enums.py`, `types.py`, `exceptions.py`, `utils.py` | Public enums (`IPTypes`, `RefreshStrategy`), types, exceptions, and utilities including key generation. |
@@ -61,8 +62,10 @@ A normal connection follows this sequence:
 
 1. `Connector` is created. It resolves credentials and options and generates
    an RSA keypair (`utils.generate_keys`) used for client certificates.
-2. `connect` parses the instance URI and retrieves cached connection
-   information. The default cache (`RefreshAheadCache`) refreshes metadata and
+2. `connect` resolves the instance and retrieves cached connection
+   information. The instance is given as an instance URI or, with
+   `dns_allowed_targets`, as a DNS name whose TXT record holds an allowed
+   instance URI. The default cache (`RefreshAheadCache`) refreshes metadata and
    certificates in the background; `refresh_strategy="lazy"` refreshes them
    when a connection needs fresh information.
 3. `AlloyDBClient` calls the AlloyDB Admin API for the instance's IP addresses
@@ -119,7 +122,8 @@ Each test builds a SQLAlchemy engine through the real `Connector` and driver
 and runs `SELECT NOW()`. The query is trivial; the point is exercising the real
 certificate refresh and mTLS path for a driver/auth-mode/network-path
 combination (public IP, direct IP, PSC; password vs. IAM auth; background vs.
-lazy refresh).
+lazy refresh). The write endpoint tests write to a temporary table instead, to
+show that the endpoint leads to an instance that accepts writes.
 
 Use `.envrc.example` as the configuration template. Set values in your local
 environment or an ignored `.envrc` file and load them before running tests.
@@ -130,22 +134,25 @@ environment or an ignored `.envrc` file and load them before running tests.
 - Enable the AlloyDB API and provide credentials with access to the instance
   (`gcloud auth application-default login`). The prerequisites in `README.md`
   describe the required IAM roles.
-- For the full suite, also set `ALLOYDB_INSTANCE_IP` and
-  `ALLOYDB_PSC_INSTANCE_URI` and run from a network that can reach both the
-  private IP and the PSC instance (the same VPC).
+- For the full suite, also set `ALLOYDB_INSTANCE_IP`,
+  `ALLOYDB_PSC_INSTANCE_URI`, `ALLOYDB_PSA_WRITE_ENDPOINT`, and
+  `ALLOYDB_PSA_WRITE_ENDPOINT_TARGET` (the allowed target for the write
+  endpoint, e.g. `projects/<PROJECT_NUMBER>`), and run from a
+  network that can reach the private IP, the PSC instance and the cluster's
+  VPC DNS (the same VPC).
 
 ```sh
 # Run without private-network access, using the public-IP test instance.
 ./scripts/test_system.sh --skip-private-ip
 
-# Run the full suite, including private IP, PSC, and direct connections.
+# Run the full suite, including private IP, PSC, write endpoint and direct connections.
 ./scripts/test_system.sh
 ```
 
 `--skip-private-ip` is a pytest option defined in `tests/system/conftest.py`;
 `test_system.sh` forwards it to pytest. It skips every test marked
 `@pytest.mark.private_ip`: tests that need network access to the instance's
-VPC (private IP, PSC and direct connections). Most connector tests connect over
+VPC (private IP, PSC, write endpoint and direct connections). Most connector tests connect over
 public IP (`ip_type="PUBLIC"`) and still run. The flag does not remove the need
 for cloud credentials or a live public-IP instance. A skipped test is not a pass: private IP coverage is
 unverified unless those tests ran. Live tests run in CI only on a self-hosted
@@ -198,8 +205,9 @@ fake success: say so explicitly and rely on unit tests, lint and mypy instead.
 - Add or update tests for behavior changes. Prefer the existing mocks in
   `tests/unit/mocks.py` for unit coverage, and do not introduce cloud
   credentials or live services into unit tests. Live tests belong in
-  `tests/system/`; tag any test that needs VPC access (private IP, PSC, direct
-  connection) with `@pytest.mark.private_ip` so `--skip-private-ip` skips it,
+  `tests/system/`; tag any test that needs VPC access (private IP, PSC, write
+  endpoint, direct connection) with `@pytest.mark.private_ip` so
+  `--skip-private-ip` skips it,
   and use `ip_type="PUBLIC"` for everything else.
 - Code style is enforced by `ruff` (line length 88, target py310; rules E/W, F,
   I with force-single-line imports and first-party `google`, and ANN, so type

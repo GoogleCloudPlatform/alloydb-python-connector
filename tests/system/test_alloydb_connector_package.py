@@ -23,6 +23,8 @@ def test_alloydbconnector_package() -> None:
     """
     assert conn_old.AsyncConnector == conn_new.AsyncConnector
     assert conn_old.Connector == conn_new.Connector
+    assert conn_old.DefaultResolver == conn_new.DefaultResolver
+    assert conn_old.DnsResolver == conn_new.DnsResolver
     assert conn_old.IPTypes == conn_new.IPTypes
     assert conn_old.RefreshStrategy == conn_new.RefreshStrategy
     assert conn_old.__version__ == conn_new.__version__
