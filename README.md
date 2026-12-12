@@ -311,6 +311,13 @@ connector's metrics flow through it. The connector never configures, flushes
 or shuts down the provider, and without a configured provider nothing is
 exported.
 
+The example below exports over OTLP. The exporter is not a connector
+dependency, so install it separately:
+
+```sh
+pip install opentelemetry-exporter-otlp-proto-grpc
+```
+
 ```python
 from opentelemetry import metrics
 from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
