@@ -43,8 +43,6 @@ from typing import Optional
 from typing import Protocol
 from typing import Sequence
 
-from opentelemetry import metrics
-
 if TYPE_CHECKING:
     from opentelemetry.metrics import CallbackOptions
     from opentelemetry.metrics import Observation
@@ -168,6 +166,11 @@ class _GlobalInstruments:
     """
 
     def __init__(self) -> None:
+        # Imported here, not at module level, so importing the connector
+        # never loads OpenTelemetry and an import failure is caught by
+        # new_global_metric_recorder like any other.
+        from opentelemetry import metrics
+
         from google.cloud.alloydbconnector.version import __version__
 
         self._lock = threading.Lock()

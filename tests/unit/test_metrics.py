@@ -407,3 +407,22 @@ async def test_async_connector_reports_to_global_provider(
             await fake_connection.close()
             (open_conns,) = points(reader, "alloydb.connector.connections.open")
             assert open_conns.value == 0
+
+
+def test_importing_connector_does_not_load_opentelemetry() -> None:
+    """OpenTelemetry loads only when a recorder is first created."""
+    code = (
+        "import sys\n"
+        "import google.cloud.alloydbconnector\n"
+        "assert 'opentelemetry.metrics' not in sys.modules\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_recorder_is_none_when_opentelemetry_fails_to_import() -> None:
+    """A broken OpenTelemetry install disables the global path instead of
+    failing the connector."""
+    connector_metrics._reset_instruments()
+    with patch.dict(sys.modules, {"opentelemetry": None}):
+        assert connector_metrics.new_global_metric_recorder("p", "l", "c", "i") is None
+    connector_metrics._reset_instruments()
