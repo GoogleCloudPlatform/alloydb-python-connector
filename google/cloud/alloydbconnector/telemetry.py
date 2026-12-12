@@ -961,7 +961,12 @@ class _TelemetryMixin:
         # not want these metrics simply does not configure an exporter.
         global_mr = new_global_metric_recorder(project, region, cluster, name)
         if global_mr is not None:
-            mr = FanOutMetricRecorder([mr, global_mr])
+            # With built-in telemetry off there is nothing to fan out to, so
+            # skip the extra layer on every socket read and write.
+            if isinstance(mr, NullMetricRecorder):
+                mr = global_mr
+            else:
+                mr = FanOutMetricRecorder([mr, global_mr])
         self._metric_recorders[instance_uri] = mr
         return mr
 
