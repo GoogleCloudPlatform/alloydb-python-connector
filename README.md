@@ -337,8 +337,12 @@ instrumentation scope is `google.cloud.alloydbconnector`.
 Every metric also carries `alloydb.project_id`, `alloydb.location`,
 `alloydb.cluster_id`, `alloydb.instance_id` and `alloydb.connector.type`.
 Dial status is one of `success`, `user_error`, `cache_error`, `tcp_error`,
-`tls_error` or `mdx_error`. These metrics are recorded whether or not
-built-in telemetry is enabled. `AsyncConnector` records open connections
+`tls_error` or `mdx_error`. With `Connector`, counting bytes and open
+connections wraps each socket, which has a small performance cost, so it
+is only done when built-in telemetry is enabled or an SDK `MeterProvider`
+is set globally. Set the provider before connecting. A custom provider that
+does not subclass `opentelemetry.sdk.metrics.MeterProvider` does not get
+bytes or open-connection counts. `AsyncConnector` records open connections
 but not bytes, since asyncpg exposes no hook for observing them.
 
 ## Import Paths

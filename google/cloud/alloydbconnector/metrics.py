@@ -106,6 +106,10 @@ class FanOutMetricRecorder:
 
     def __init__(self, recorders: Sequence[MetricRecorder]) -> None:
         self._recorders = tuple(recorders)
+        # Byte counts run on every socket read and write, so they call
+        # bound methods resolved once here instead of going through _each.
+        self._bytes_rx = tuple(r.record_bytes_rx for r in self._recorders)
+        self._bytes_tx = tuple(r.record_bytes_tx for r in self._recorders)
 
     @property
     def recorders(self) -> tuple[MetricRecorder, ...]:
@@ -131,10 +135,18 @@ class FanOutMetricRecorder:
         self._each("record_closed_connection", attrs)
 
     def record_bytes_rx(self, count: int) -> None:
-        self._each("record_bytes_rx", count)
+        for record in self._bytes_rx:
+            try:
+                record(count)
+            except Exception as e:
+                logger.debug(f"Failed to record connector metric (bytes_rx): {e}")
 
     def record_bytes_tx(self, count: int) -> None:
-        self._each("record_bytes_tx", count)
+        for record in self._bytes_tx:
+            try:
+                record(count)
+            except Exception as e:
+                logger.debug(f"Failed to record connector metric (bytes_tx): {e}")
 
     def record_refresh_count(self, attrs: TelemetryAttributes) -> None:
         self._each("record_refresh_count", attrs)
@@ -326,3 +338,22 @@ def new_global_metric_recorder(
     except Exception as e:
         logger.debug(f"Failed to initialize OpenTelemetry metrics: {e}")
         return None
+
+
+def _global_metrics_configured() -> bool:
+    """Report whether the application set an SDK MeterProvider globally.
+
+    Until it does, get_meter_provider() returns OpenTelemetry's proxy, whose
+    instruments drop every measurement. Callers use this to skip work whose
+    only output would be dropped, such as wrapping sockets to count bytes.
+    A custom provider that does not subclass the SDK's MeterProvider is not
+    detected. Never raises.
+    """
+    try:
+        from opentelemetry import metrics
+        from opentelemetry.sdk.metrics import MeterProvider
+
+        return isinstance(metrics.get_meter_provider(), MeterProvider)
+    except Exception as e:
+        logger.debug(f"Failed to inspect the global MeterProvider: {e}")
+        return False

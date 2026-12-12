@@ -19,6 +19,7 @@ import sys
 import textwrap
 from typing import Any
 from typing import Iterator
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 from mocks import FakeAlloyDBClient
@@ -194,6 +195,9 @@ class _Spy(NullMetricRecorder):
     def record_bytes_rx(self, count: int) -> None:
         self.calls.append("bytes_rx")
 
+    def record_bytes_tx(self, count: int) -> None:
+        self.calls.append("bytes_tx")
+
 
 class _Broken(NullMetricRecorder):
     def record_dial_count(self, attrs: TelemetryAttributes) -> None:
@@ -202,13 +206,17 @@ class _Broken(NullMetricRecorder):
     def record_bytes_rx(self, count: int) -> None:
         raise RuntimeError("boom")
 
+    def record_bytes_tx(self, count: int) -> None:
+        raise RuntimeError("boom")
+
 
 def test_fan_out_delivers_to_every_recorder() -> None:
     a, b = _Spy(), _Spy()
     fan_out = FanOutMetricRecorder([a, b])
     fan_out.record_dial_count(TelemetryAttributes())
     fan_out.record_bytes_rx(1)
-    assert a.calls == b.calls == ["dial_count", "bytes_rx"]
+    fan_out.record_bytes_tx(1)
+    assert a.calls == b.calls == ["dial_count", "bytes_rx", "bytes_tx"]
 
 
 def test_fan_out_isolates_a_failing_recorder() -> None:
@@ -216,7 +224,41 @@ def test_fan_out_isolates_a_failing_recorder() -> None:
     fan_out = FanOutMetricRecorder([_Broken(), spy])
     fan_out.record_dial_count(TelemetryAttributes())
     fan_out.record_bytes_rx(1)
-    assert spy.calls == ["dial_count", "bytes_rx"]
+    fan_out.record_bytes_tx(1)
+    assert spy.calls == ["dial_count", "bytes_rx", "bytes_tx"]
+
+
+@pytest.mark.usefixtures("reader")
+def test_builtin_off_uses_global_recorder_without_fan_out(
+    credentials: FakeCredentials,
+) -> None:
+    """With built-in telemetry off, the connector holds the global recorder
+    itself, so socket reads and writes skip the fan-out layer."""
+    with Connector(credentials) as connector:
+        connector._enable_builtin_telemetry = False
+        assert isinstance(
+            connector._metric_recorder(INSTANCE_URI), GlobalMetricRecorder
+        )
+
+
+@pytest.mark.usefixtures("reader")
+def test_builtin_on_fans_out_to_both_recorders(
+    credentials: FakeCredentials,
+) -> None:
+    builtin = MagicMock()  # stands in for the built-in _MetricRecorder
+
+    class _Provider:
+        def create_metric_recorder(self, **kwargs: Any) -> MagicMock:
+            return builtin
+
+    with Connector(credentials) as connector:
+        with patch.object(
+            connector, "_get_telemetry_provider", return_value=_Provider()
+        ):
+            mr = connector._metric_recorder(INSTANCE_URI)
+    assert isinstance(mr, FanOutMetricRecorder)
+    assert mr.recorders[0] is builtin
+    assert isinstance(mr.recorders[1], GlobalMetricRecorder)
 
 
 def test_new_global_metric_recorder_never_raises() -> None:
@@ -319,9 +361,9 @@ def test_connector_reports_bytes_and_open_connections(
     fake_client: FakeAlloyDBClient,
     reader: InMemoryMetricReader,
 ) -> None:
-    """Bytes and open connections reach the global path even with built-in
-    telemetry off, matching AsyncConnector and the Go connector. The fake
-    server sends the instance name once the metadata exchange is done."""
+    """With an SDK MeterProvider set, bytes and open connections reach the
+    global path even with built-in telemetry off. The fake server sends the
+    instance name once the metadata exchange is done."""
 
     def driver(sock: Any, **kwargs: Any) -> Any:
         assert sock.recv(1024) == b"test-instance"
@@ -330,7 +372,13 @@ def test_connector_reports_bytes_and_open_connections(
     with Connector(credentials) as connector:
         connector._enable_builtin_telemetry = False
         connector._client = fake_client
-        with patch("google.cloud.alloydbconnector.pg8000.connect", driver):
+        with (
+            patch(
+                "google.cloud.alloydbconnector.connector._global_metrics_configured",
+                return_value=True,
+            ),
+            patch("google.cloud.alloydbconnector.pg8000.connect", driver),
+        ):
             conn = connector.connect(INSTANCE_URI, "pg8000", user="u", db="d")
 
         (rx,) = points(reader, "alloydb.connector.bytes.received")
@@ -426,3 +474,31 @@ def test_recorder_is_none_when_opentelemetry_fails_to_import() -> None:
     with patch.dict(sys.modules, {"opentelemetry": None}):
         assert connector_metrics.new_global_metric_recorder("p", "l", "c", "i") is None
     connector_metrics._reset_instruments()
+
+
+def test_global_metrics_configured_only_with_sdk_provider() -> None:
+    """False until the application sets an SDK MeterProvider. An explicit
+    NoOpMeterProvider exports nothing, so it does not count either. Runs in
+    a subprocess because the global provider can only be set once."""
+    code = textwrap.dedent(
+        """
+        from unittest.mock import patch
+
+        from opentelemetry import metrics
+        from opentelemetry.metrics import NoOpMeterProvider
+        from opentelemetry.sdk.metrics import MeterProvider
+
+        from google.cloud.alloydbconnector.metrics import (
+            _global_metrics_configured,
+        )
+
+        assert _global_metrics_configured() is False
+        with patch.object(
+            metrics, "get_meter_provider", return_value=NoOpMeterProvider()
+        ):
+            assert _global_metrics_configured() is False
+        metrics.set_meter_provider(MeterProvider())
+        assert _global_metrics_configured() is True
+        """
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

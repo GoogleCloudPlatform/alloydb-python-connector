@@ -43,6 +43,7 @@ from google.cloud.alloydbconnector.exceptions import ClosedConnectorError
 from google.cloud.alloydbconnector.instance import RefreshAheadCache
 from google.cloud.alloydbconnector.instrumented_socket import InstrumentedSocket
 from google.cloud.alloydbconnector.lazy import LazyRefreshCache
+from google.cloud.alloydbconnector.metrics import _global_metrics_configured
 import google.cloud.alloydbconnector.pg8000 as pg8000
 import google.cloud.alloydbconnector.psycopg as psycopg
 from google.cloud.alloydbconnector.static import StaticConnectionInfoCache
@@ -54,7 +55,6 @@ from google.cloud.alloydbconnector.telemetry import DIAL_TLS_ERROR
 from google.cloud.alloydbconnector.telemetry import DIAL_USER_ERROR
 from google.cloud.alloydbconnector.telemetry import REFRESH_AHEAD_TYPE
 from google.cloud.alloydbconnector.telemetry import REFRESH_LAZY_TYPE
-from google.cloud.alloydbconnector.telemetry import NullMetricRecorder
 from google.cloud.alloydbconnector.telemetry import TelemetryAttributes
 from google.cloud.alloydbconnector.telemetry import _TelemetryMixin
 from google.cloud.alloydbconnector.types import CacheTypes
@@ -418,14 +418,14 @@ class Connector(_TelemetryMixin):
             attrs.dial_status = DIAL_USER_ERROR
             try:
                 # InstrumentedSocket stands between the driver and its socket
-                # for the life of the connection, so it is only installed when
-                # something records metrics: built-in telemetry, the global
-                # OpenTelemetry provider, or both. Opting out of built-in
-                # telemetry alone must not zero out bytes and open connections
-                # on the global provider, matching AsyncConnector.
+                # for the life of the connection, which has a performance
+                # cost. It is only installed when something will export what
+                # it counts: built-in telemetry, or an SDK MeterProvider the
+                # application set globally. Otherwise the driver gets the
+                # plain socket.
                 instrumented_sock = (
                     InstrumentedSocket(sock, mr, attrs)
-                    if type(mr) is not NullMetricRecorder
+                    if self._enable_builtin_telemetry or _global_metrics_configured()
                     else None
                 )
                 connect_partial = partial(
