@@ -229,6 +229,13 @@ class _GlobalInstruments:
             return totals
 
     def _observe(self, received: bool) -> Iterable[Observation]:
+        """Report each instance's running byte total.
+
+        Zero totals are skipped, like telemetry._TelemetryProvider's
+        _observe_bytes, so an instance that never counts bytes (every
+        AsyncConnector, which has no socket hook) does not export a series
+        stuck at zero.
+        """
         from opentelemetry.metrics import Observation
 
         with self._lock:
@@ -237,7 +244,8 @@ class _GlobalInstruments:
         for totals in all_totals:
             with totals.lock:
                 value = totals.rx if received else totals.tx
-            observations.append(Observation(value, totals.attributes))
+            if value:
+                observations.append(Observation(value, totals.attributes))
         return observations
 
     def _observe_rx(self, options: CallbackOptions) -> Iterable[Observation]:

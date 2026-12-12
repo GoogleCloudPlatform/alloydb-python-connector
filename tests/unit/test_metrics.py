@@ -150,6 +150,15 @@ def test_attributes_match_go(reader: InMemoryMetricReader) -> None:
     assert dict(rx.attributes) == TARGET
 
 
+def test_zero_byte_totals_are_not_exported(reader: InMemoryMetricReader) -> None:
+    r = recorder()
+    assert points(reader, "alloydb.connector.bytes.received") == []
+    r.record_bytes_rx(3)
+    (rx,) = points(reader, "alloydb.connector.bytes.received")
+    assert rx.value == 3
+    assert points(reader, "alloydb.connector.bytes.sent") == []
+
+
 def test_open_connections_goes_up_and_down(reader: InMemoryMetricReader) -> None:
     r = recorder()
     attrs = TelemetryAttributes()
@@ -455,6 +464,11 @@ async def test_async_connector_reports_to_global_provider(
             await fake_connection.close()
             (open_conns,) = points(reader, "alloydb.connector.connections.open")
             assert open_conns.value == 0
+
+            # AsyncConnector cannot count bytes, so it exports no byte series
+            # rather than one stuck at zero.
+            assert points(reader, "alloydb.connector.bytes.sent") == []
+            assert points(reader, "alloydb.connector.bytes.received") == []
 
 
 def test_importing_connector_does_not_load_opentelemetry() -> None:
