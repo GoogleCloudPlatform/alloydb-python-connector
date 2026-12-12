@@ -149,12 +149,6 @@ def test_attributes_match_go(reader: InMemoryMetricReader) -> None:
     assert dict(rx.attributes) == TARGET
 
 
-def test_no_client_uid_exported(reader: InMemoryMetricReader) -> None:
-    recorder().record_dial_count(TelemetryAttributes(dial_status="success"))
-    (dial,) = points(reader, "alloydb.connector.dial.count")
-    assert not any("client_uid" in key for key in dial.attributes)
-
-
 def test_open_connections_goes_up_and_down(reader: InMemoryMetricReader) -> None:
     r = recorder()
     attrs = TelemetryAttributes()

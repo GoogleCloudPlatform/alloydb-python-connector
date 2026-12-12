@@ -85,13 +85,15 @@ from typing import Union
 import uuid
 import warnings
 
+from google.cloud.alloydbconnector.metrics import _PYTHON_CONNECTOR
 from google.cloud.alloydbconnector.metrics import FanOutMetricRecorder
+from google.cloud.alloydbconnector.metrics import MetricRecorder
+from google.cloud.alloydbconnector.metrics import _auth_type_value
 from google.cloud.alloydbconnector.metrics import new_global_metric_recorder
 from google.cloud.alloydbconnector.utils import _DEFAULT_UNIVERSE_DOMAIN
 
 logger = logging.getLogger(__name__)
 
-_PYTHON_CONNECTOR = "python"
 
 # Meter name — matches Go connector.
 _METER_NAME = "alloydb.googleapis.com/client/connector"
@@ -193,10 +195,6 @@ class TelemetryAttributes:
     dial_status: str = ""
     refresh_status: str = ""
     refresh_type: str = ""
-
-
-def _auth_type_value(iam_authn: bool) -> str:
-    return "iam" if iam_authn else "built_in"
 
 
 def _version() -> str:
@@ -840,7 +838,7 @@ class _MetricRecorder:
 
 
 # Type alias for use in type annotations.
-MetricRecorderType = Union[_MetricRecorder, NullMetricRecorder, FanOutMetricRecorder]
+MetricRecorderType = MetricRecorder
 TelemetryProviderType = Union[_TelemetryProvider, NullTelemetryProvider]
 
 

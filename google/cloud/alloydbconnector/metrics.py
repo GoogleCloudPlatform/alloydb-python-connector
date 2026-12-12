@@ -72,7 +72,13 @@ CACHE_HIT = "alloydb.cache.hit"
 STATUS = "alloydb.status"
 REFRESH_TYPE = "alloydb.refresh.type"
 
-_PYTHON = "python"
+# Shared with telemetry.py, which imports them from here: this module cannot
+# import telemetry.py at runtime without a circular import.
+_PYTHON_CONNECTOR = "python"
+
+
+def _auth_type_value(iam_authn: bool) -> str:
+    return "iam" if iam_authn else "built_in"
 
 
 class MetricRecorder(Protocol):
@@ -152,7 +158,7 @@ class _ByteTotals:
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
-class _Instruments:
+class _GlobalInstruments:
     """The global path's instruments, created once per process.
 
     Byte counters are observable, as in telemetry.py: a socket read only
@@ -226,15 +232,15 @@ class _Instruments:
         return self._observe(received=False)
 
 
-_instruments: Optional[_Instruments] = None
+_instruments: Optional[_GlobalInstruments] = None
 _instruments_lock = threading.Lock()
 
 
-def _get_instruments() -> _Instruments:
+def _get_instruments() -> _GlobalInstruments:
     global _instruments
     with _instruments_lock:
         if _instruments is None:
-            _instruments = _Instruments()
+            _instruments = _GlobalInstruments()
         return _instruments
 
 
@@ -243,10 +249,6 @@ def _reset_instruments() -> None:
     global _instruments
     with _instruments_lock:
         _instruments = None
-
-
-def _auth_type(iam_authn: bool) -> str:
-    return "iam" if iam_authn else "built_in"
 
 
 class GlobalMetricRecorder:
@@ -265,7 +267,7 @@ class GlobalMetricRecorder:
             LOCATION: location,
             CLUSTER_ID: cluster,
             INSTANCE_ID: instance,
-            CONNECTOR_TYPE: _PYTHON,
+            CONNECTOR_TYPE: _PYTHON_CONNECTOR,
         }
         self._bytes = self._instruments.byte_totals(self._target)
 
@@ -274,7 +276,7 @@ class GlobalMetricRecorder:
             1,
             {
                 **self._target,
-                AUTH_TYPE: _auth_type(attrs.iam_authn),
+                AUTH_TYPE: _auth_type_value(attrs.iam_authn),
                 CACHE_HIT: attrs.cache_hit,
                 STATUS: attrs.dial_status,
             },
@@ -285,12 +287,12 @@ class GlobalMetricRecorder:
 
     def record_open_connection(self, attrs: TelemetryAttributes) -> None:
         self._instruments.connections_open.add(
-            1, {**self._target, AUTH_TYPE: _auth_type(attrs.iam_authn)}
+            1, {**self._target, AUTH_TYPE: _auth_type_value(attrs.iam_authn)}
         )
 
     def record_closed_connection(self, attrs: TelemetryAttributes) -> None:
         self._instruments.connections_open.add(
-            -1, {**self._target, AUTH_TYPE: _auth_type(attrs.iam_authn)}
+            -1, {**self._target, AUTH_TYPE: _auth_type_value(attrs.iam_authn)}
         )
 
     def record_bytes_rx(self, count: int) -> None:
