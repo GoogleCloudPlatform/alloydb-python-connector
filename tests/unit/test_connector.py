@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+from contextlib import contextmanager
 import socket
 import ssl
 import struct
@@ -22,15 +23,21 @@ from threading import Thread
 import time
 import tracemalloc
 from typing import Any
+from typing import Callable
+from typing import Iterable
+from typing import Iterator
 from typing import Optional
 from typing import Union
 
 from mock import MagicMock
 from mock import call
 from mock import patch
+from mocks import WRITE_ENDPOINT
 from mocks import FakeAlloyDBClient
 from mocks import FakeCredentials
 from mocks import FakeCredentialsRequiresScopes
+from mocks import FakeDnsResolver
+from mocks import FakeTLSServer
 from mocks import write_static_info
 import pytest
 
@@ -39,16 +46,22 @@ from google.api_core.retry.retry_unary import Retry
 from google.auth.exceptions import DefaultCredentialsError
 import google.cloud.alloydb_connectors_v1.proto.resources_pb2 as connectorspb
 from google.cloud.alloydbconnector import Connector
+from google.cloud.alloydbconnector import DefaultResolver
+from google.cloud.alloydbconnector import DnsResolver
 from google.cloud.alloydbconnector import IPTypes
 from google.cloud.alloydbconnector.client import AlloyDBClient
+from google.cloud.alloydbconnector.connection_info import ConnectionInfo
 from google.cloud.alloydbconnector.connector import _MDX_RECV_CHUNK_SIZE
 from google.cloud.alloydbconnector.connector import MAX_MDX_RESPONSE_BYTES
 from google.cloud.alloydbconnector.connector import _dial_phase
+from google.cloud.alloydbconnector.connector import _shutdown_socket
 from google.cloud.alloydbconnector.connector import _tag_dial_phase
 from google.cloud.alloydbconnector.exceptions import ClosedConnectorError
+from google.cloud.alloydbconnector.exceptions import DnsResolutionError
 from google.cloud.alloydbconnector.exceptions import IPTypeNotFoundError
 from google.cloud.alloydbconnector.instance import RefreshAheadCache
 from google.cloud.alloydbconnector.instrumented_socket import InstrumentedSocket
+from google.cloud.alloydbconnector.psycopg import _proxy as _psycopg_proxy
 from google.cloud.alloydbconnector.static import StaticConnectionInfoCache
 from google.cloud.alloydbconnector.telemetry import DIAL_CACHE_ERROR
 from google.cloud.alloydbconnector.telemetry import DIAL_MDX_ERROR
@@ -1615,3 +1628,991 @@ def test_metadata_exchange_error_response(
             match="Metadata Exchange request has failed with error: IAM check failed",
         ):
             connector._metadata_exchange(sock, INSTANCE_URI, False)  # type: ignore[arg-type]
+
+
+INSTANCE_URI_2 = (
+    "projects/test-project/locations/test-region-2"
+    "/clusters/test-cluster-2/instances/test-instance-2"
+)
+# Allows the instances of FakeAlloyDBClient.
+TEST_ALLOWED_TARGETS = ("projects/test-project",)
+
+
+def _dns_connector(
+    credentials: FakeCredentials,
+    client: FakeAlloyDBClient,
+    **kwargs: Any,
+) -> Connector:
+    """A Connector whose DNS resolver finds a TXT record holding INSTANCE_URI
+    for any DNS name."""
+    kwargs.setdefault("enable_builtin_telemetry", False)
+    kwargs.setdefault("dns_allowed_targets", TEST_ALLOWED_TARGETS)
+    connector = Connector(credentials, resolver=FakeDnsResolver, **kwargs)
+    connector._client = client
+    connector._resolver.records = [INSTANCE_URI]
+    return connector
+
+
+def _capturing_connect(sockets: list) -> Callable[..., object]:
+    """Stands in for a database driver, which keeps the socket it is given for
+    the life of the connection."""
+
+    def connect(sock: object, **kwargs: object) -> object:
+        sockets.append(sock)
+        return object()
+
+    return connect
+
+
+def _eventually(predicate: Callable[[], bool], timeout: float = 5) -> bool:
+    """Reports whether predicate becomes true within the timeout."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.001)
+    return True
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_connect_with_dns_name(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """With dns_allowed_targets, connect accepts a DNS name (e.g. a write
+    endpoint), connects to the instance its TXT record holds, and verifies the
+    server certificate against the DNS name."""
+    sockets: list = []
+    with _dns_connector(credentials, fake_client) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.pg8000.connect", _capturing_connect(sockets)
+        ):
+            # equivalent spellings of the DNS name (trailing dot, uppercase)
+            for name in [
+                WRITE_ENDPOINT,
+                WRITE_ENDPOINT + ".",
+                "MY-ENDPOINT.Global.AlloyDB-PSA.goog",
+            ]:
+                connector.connect(name, "pg8000", user="u", password="p", db="d")
+        # all share one connection info cache, keyed by the instance
+        assert list(connector._cache) == [INSTANCE_URI]
+    assert [sock.server_hostname for sock in sockets] == [WRITE_ENDPOINT] * 3
+    for sock in sockets:
+        sock.close()
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_connect_with_dns_resolver_accepts_instance_uri(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """A Connector with dns_allowed_targets still accepts an instance URI,
+    without a DNS lookup, and verifies the server certificate against the IP
+    address of the instance."""
+    sockets: list = []
+    with _dns_connector(credentials, fake_client) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.pg8000.connect", _capturing_connect(sockets)
+        ):
+            connector.connect(INSTANCE_URI, "pg8000", user="u", password="p", db="d")
+        assert connector._resolver.lookups == []
+        # only connections made through a DNS name are watched
+        assert connector._dns_watcher._conns == {}
+    assert sockets[0].server_hostname == "127.0.0.1"
+    sockets[0].close()
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_connect_with_dns_name_requires_matching_certificate(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """The server certificate does not carry this DNS name, so the TLS
+    handshake must fail even though the certificate is valid for the IP
+    address being connected to."""
+    with _dns_connector(credentials, fake_client) as connector:
+        with pytest.raises(ssl.SSLCertVerificationError):
+            connector.connect(
+                "other-endpoint.global.alloydb-psa.goog",
+                "pg8000",
+                user="u",
+                password="p",
+                db="d",
+            )
+
+
+def test_connect_with_dns_name_requires_dns_resolver(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """Without dns_allowed_targets, a DNS name is rejected like any other
+    malformed instance URI."""
+    with Connector(credentials) as connector:
+        connector._client = fake_client
+        with pytest.raises(ValueError, match="Arg `instance_uri` must have format"):
+            connector.connect(WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d")
+
+
+def test_connect_with_dns_name_lookup_failure(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    with _dns_connector(credentials, fake_client) as connector:
+        connector._resolver.error = OSError("dns down")
+        with pytest.raises(DnsResolutionError, match="dns down"):
+            connector.connect(WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d")
+        assert connector._cache == {}
+
+
+def test_connect_with_dns_resolver_rejects_invalid_name(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    with _dns_connector(credentials, fake_client) as connector:
+        with pytest.raises(ValueError, match="or be a valid DNS domain name"):
+            connector.connect("not a domain", "pg8000", user="u", password="p", db="d")
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_connect_with_dns_name_records_metrics_for_the_instance(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """Metrics are keyed by the instance, however the caller addressed it. A
+    DNS name that fails to resolve has no instance to report against."""
+    connector = _dns_connector(credentials, fake_client)
+    connector._enable_builtin_telemetry = True
+    mr = _RecordingMetricRecorder()
+    connector._metric_recorders[INSTANCE_URI] = mr
+    with connector:
+        with patch("google.cloud.alloydbconnector.pg8000.connect") as mock_connect:
+            mock_connect.return_value = True
+            connector.connect(WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d")
+        assert mr.dial_statuses == [DIAL_SUCCESS]
+        assert len(mr.latencies) == 1
+
+        connector._resolver.error = OSError("dns down")
+        with pytest.raises(DnsResolutionError):
+            connector.connect(WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d")
+        assert mr.dial_statuses == [DIAL_SUCCESS]
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_connect_with_dns_name_latency_includes_dns_lookup(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """Like the Go connector, dial latency includes the time taken to resolve
+    the DNS name."""
+
+    class SlowDnsResolver(FakeDnsResolver):
+        async def _lookup_txt(self, domain_name: str) -> list[str]:
+            await asyncio.sleep(0.2)
+            return await super()._lookup_txt(domain_name)
+
+    connector = Connector(
+        credentials,
+        resolver=SlowDnsResolver,
+        dns_allowed_targets=TEST_ALLOWED_TARGETS,
+    )
+    connector._client = fake_client
+    connector._resolver.records = [INSTANCE_URI]
+    connector._enable_builtin_telemetry = True
+    mr = _RecordingMetricRecorder()
+    connector._metric_recorders[INSTANCE_URI] = mr
+    with connector:
+        with patch("google.cloud.alloydbconnector.pg8000.connect") as mock_connect:
+            mock_connect.return_value = True
+            # Fetch the connection info first, so that the DNS lookup is the
+            # only slow part of the second dial.
+            connector.connect(INSTANCE_URI, "pg8000", user="u", password="p", db="d")
+            connector.connect(WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d")
+    _, latency_ms = mr.latencies
+    assert latency_ms >= 150
+
+
+@contextmanager
+def _recording_shutdowns() -> Iterator[list]:
+    """Records the sockets whose TCP connection is shut down."""
+    shut_down: list = []
+    tcp_shutdown = socket.socket.shutdown
+
+    def shutdown(self: socket.socket, how: int) -> None:
+        shut_down.append(self)
+        tcp_shutdown(self, how)
+
+    with patch.object(socket.socket, "shutdown", shutdown):
+        yield shut_down
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_dns_name_change_closes_connections(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """When the TXT record of a DNS name points to a different instance, e.g.
+    after a switchover, the connections made through the name to the old
+    instance are ended, so that connection pools reconnect to the new
+    instance."""
+    sockets: list = []
+    with _recording_shutdowns() as shut_down:
+        with _dns_connector(
+            credentials, fake_client, failover_period=0.01
+        ) as connector:
+            with patch(
+                "google.cloud.alloydbconnector.pg8000.connect",
+                _capturing_connect(sockets),
+            ):
+                connector.connect(
+                    WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d"
+                )
+                # Removing the connection info cache (e.g. after a refresh
+                # error) must not detach earlier connections from the DNS
+                # name.
+                asyncio.run_coroutine_threadsafe(
+                    connector._remove_cached(INSTANCE_URI), connector._loop
+                ).result()
+                connector.connect(
+                    WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d"
+                )
+
+                connector._resolver.records = [INSTANCE_URI_2]
+                connector.connect(
+                    WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d"
+                )
+
+            old_sock, old_sock_2, new_sock = sockets
+            assert _eventually(
+                lambda: old_sock in shut_down and old_sock_2 in shut_down
+            )
+            assert new_sock not in shut_down
+            # The driver owns the sockets and may be using them on another
+            # thread, so their connections are shut down and the sockets are
+            # left for the driver to close.
+            assert old_sock.fileno() != -1
+            assert old_sock_2.fileno() != -1
+            # only the connection to the new instance is still watched
+            tracked = connector._dns_watcher._conns[WRITE_ENDPOINT]
+            assert [ref() for ref, _ in tracked] == [new_sock]
+    for sock in sockets:
+        sock.close()
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_dns_name_change_records_closed_connection(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """A connection ended because its DNS name moved is recorded as closed
+    right away, so that open_connections does not keep counting it while the
+    driver has yet to close the socket."""
+    sockets: list = []
+    connector = _dns_connector(credentials, fake_client, failover_period=0.01)
+    connector._enable_builtin_telemetry = True
+    mr = _RecordingMetricRecorder()
+    connector._metric_recorders[INSTANCE_URI] = mr
+    with connector:
+        with patch(
+            "google.cloud.alloydbconnector.pg8000.connect", _capturing_connect(sockets)
+        ):
+            connector.connect(WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d")
+        (sock,) = sockets
+        assert isinstance(sock, InstrumentedSocket)
+        assert mr.open_calls == 1
+        assert mr.closed_calls == 0
+
+        connector._resolver.records = [INSTANCE_URI_2]
+
+        assert _eventually(lambda: mr.closed_calls == 1)
+        # the driver closing the socket later is not recorded a second time
+        sock.close()
+        assert mr.closed_calls == 1
+        assert sock.fileno() == -1
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_dns_name_is_not_looked_up_once_its_connections_are_closed(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """A connection that the driver has closed needs no more watching. With
+    none left, the DNS name is not looked up any more."""
+    sockets: list = []
+    with _dns_connector(credentials, fake_client, failover_period=0.01) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.pg8000.connect", _capturing_connect(sockets)
+        ):
+            connector.connect(WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d")
+        watcher = connector._dns_watcher
+        assert WRITE_ENDPOINT in watcher._conns
+
+        sockets[0].close()
+
+        assert _eventually(lambda: watcher._conns == {})
+        lookups = len(connector._resolver.lookups)
+        time.sleep(0.05)
+        assert len(connector._resolver.lookups) == lookups
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_failover_period_of_zero_disables_dns_name_checks(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    sockets: list = []
+    with _dns_connector(credentials, fake_client, failover_period=0) as connector:
+        with patch(
+            "google.cloud.alloydbconnector.pg8000.connect", _capturing_connect(sockets)
+        ):
+            connector.connect(WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d")
+        assert connector._dns_watcher._conns == {}
+        assert connector._dns_watcher._task is None
+    sockets[0].close()
+
+
+@pytest.mark.parametrize("failover_period", [-1, float("nan")])
+def test_Connector_init_invalid_failover_period(
+    credentials: FakeCredentials, failover_period: float
+) -> None:
+    threads = threading.active_count()
+    with pytest.raises(ValueError) as exc_info:
+        Connector(credentials, failover_period=failover_period)
+    assert exc_info.value.args[0] == (
+        "Arg `failover_period` must be a non-negative number of seconds, "
+        f"got {failover_period}."
+    )
+    # the background thread of the connector was not started
+    assert threading.active_count() <= threads
+
+
+def test_Connector_init_rejects_resolver_instance(
+    credentials: FakeCredentials,
+) -> None:
+    """The resolver is given as a class. An instance, which is an easy
+    mistake to make, is rejected with an explanation, before the background
+    thread of the connector is started."""
+    threads = threading.active_count()
+    with pytest.raises(TypeError, match="must be a resolver class"):
+        Connector(credentials, resolver=DnsResolver())  # type: ignore[arg-type]
+    assert threading.active_count() <= threads
+
+
+def test_dns_allowed_targets_selects_resolver(
+    credentials: FakeCredentials,
+) -> None:
+    """Without dns_allowed_targets, Connector uses DefaultResolver. With
+    dns_allowed_targets, it selects DnsResolver automatically and also accepts
+    an explicit resolver=DnsResolver."""
+    with Connector(credentials) as default_conn:
+        assert isinstance(default_conn._resolver, DefaultResolver)
+
+    with Connector(credentials, resolver=DefaultResolver) as explicit_default:
+        assert isinstance(explicit_default._resolver, DefaultResolver)
+
+    for kwargs in [
+        {"dns_allowed_targets": TEST_ALLOWED_TARGETS},
+        {"dns_allowed_targets": iter(TEST_ALLOWED_TARGETS)},
+        {"resolver": DnsResolver, "dns_allowed_targets": TEST_ALLOWED_TARGETS},
+    ]:
+        with Connector(credentials, **kwargs) as dns_conn:
+            assert isinstance(dns_conn._resolver, DnsResolver)
+            assert dns_conn._resolver._allowlist.allows(INSTANCE_URI)
+            assert not dns_conn._resolver._allowlist.allows(
+                "projects/other-project/locations/r/clusters/c/instances/i"
+            )
+
+
+@pytest.mark.parametrize(
+    "kwargs, exc_type, match",
+    [
+        (
+            {"resolver": DnsResolver},
+            ValueError,
+            "requires at least one target in `dns_allowed_targets`",
+        ),
+        (
+            {"dns_allowed_targets": []},
+            ValueError,
+            "requires at least one target in `dns_allowed_targets`",
+        ),
+        (
+            {"dns_allowed_targets": iter([])},
+            ValueError,
+            "requires at least one target in `dns_allowed_targets`",
+        ),
+        (
+            {"resolver": DnsResolver, "dns_allowed_targets": []},
+            ValueError,
+            "requires at least one target in `dns_allowed_targets`",
+        ),
+        (
+            {
+                "resolver": DefaultResolver,
+                "dns_allowed_targets": TEST_ALLOWED_TARGETS,
+            },
+            ValueError,
+            "can only be used with `DnsResolver`",
+        ),
+        (
+            {"dns_allowed_targets": ["projects/test-project", "my-project"]},
+            ValueError,
+            "Invalid allowed target",
+        ),
+        (
+            {"dns_allowed_targets": ""},
+            TypeError,
+            "Allowed targets must be an iterable of target URI strings",
+        ),
+        (
+            {"dns_allowed_targets": "projects/test-project"},
+            TypeError,
+            "Allowed targets must be an iterable of target URI strings",
+        ),
+        (
+            {"dns_allowed_targets": [123]},
+            TypeError,
+            "Each allowed target must be a str",
+        ),
+        (
+            {"dns_allowed_targets": 123},
+            TypeError,
+            "not iterable",
+        ),
+    ],
+)
+def test_Connector_init_invalid_dns_allowed_targets(
+    credentials: FakeCredentials,
+    kwargs: dict[str, Any],
+    exc_type: type[Exception],
+    match: str,
+) -> None:
+    """Invalid dns_allowed_targets combinations are rejected before the
+    background thread of the connector is started."""
+    threads = threading.active_count()
+    with pytest.raises(exc_type, match=match):
+        Connector(credentials, **kwargs)
+    assert threading.active_count() <= threads
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_connect_with_dns_name_to_disallowed_target_errors(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """When a DNS name's TXT record points to an instance outside the allowed
+    targets, connect fails, the watcher keeps connections to the allowed
+    instance open, and direct instance URIs remain unrestricted."""
+    sockets: list = []
+    allowed_cluster = (
+        "projects/test-project/locations/test-region/clusters/test-cluster"
+    )
+    with _recording_shutdowns() as shut_down:
+        with _dns_connector(
+            credentials,
+            fake_client,
+            failover_period=0.005,
+            dns_allowed_targets=[allowed_cluster],
+        ) as connector:
+            with patch(
+                "google.cloud.alloydbconnector.pg8000.connect",
+                _capturing_connect(sockets),
+            ):
+                connector.connect(
+                    WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d"
+                )
+                connector._resolver.records = [INSTANCE_URI_2]
+                with pytest.raises(
+                    DnsResolutionError, match="which is not an allowed target"
+                ):
+                    connector.connect(
+                        WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d"
+                    )
+                assert INSTANCE_URI_2 not in connector._cache
+                lookups_before = len(connector._resolver.lookups)
+                assert _eventually(
+                    lambda: len(connector._resolver.lookups) >= lookups_before + 3
+                )
+                assert shut_down == []
+                # Direct instance URIs are not restricted by dns_allowed_targets.
+                connector.connect(
+                    INSTANCE_URI_2, "pg8000", user="u", password="p", db="d"
+                )
+    assert len(sockets) == 2
+    for sock in sockets:
+        sock.close()
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_connect_with_metadata_exchange_override(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """A subclass that overrides metadata_exchange with the signature it had
+    before it took a server name keeps working for instance URIs."""
+
+    class LegacyConnector(Connector):
+        def metadata_exchange(  # type: ignore[override]
+            self,
+            instance_uri: str,
+            ip_address: str,
+            ctx: ssl.SSLContext,
+            enable_iam_auth: bool,
+        ) -> ssl.SSLSocket:
+            return super().metadata_exchange(
+                instance_uri, ip_address, ctx, enable_iam_auth
+            )
+
+    with LegacyConnector(credentials) as connector:
+        connector._client = fake_client
+        with patch("google.cloud.alloydbconnector.pg8000.connect") as mock_connect:
+            mock_connect.return_value = True
+            connection = connector.connect(
+                INSTANCE_URI, "pg8000", user="u", password="p", db="d"
+            )
+    assert connection is True
+
+
+@pytest.mark.usefixtures("proxy_server")
+def test_close_stops_dns_name_checks_and_keeps_connections_open(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    sockets: list = []
+    with _recording_shutdowns() as shut_down:
+        connector = _dns_connector(credentials, fake_client, failover_period=0.01)
+        with patch(
+            "google.cloud.alloydbconnector.pg8000.connect", _capturing_connect(sockets)
+        ):
+            connector.connect(WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d")
+        task = connector._dns_watcher._task
+        assert task is not None and not task.done()
+
+        connector.close()
+
+        assert task.done()
+        assert shut_down == []
+    sockets[0].close()
+
+
+class _BlockingDnsResolver(FakeDnsResolver):
+    """A DnsResolver whose lookups do not return until they are cancelled."""
+
+    def __init__(self, allowed_targets: Iterable[str] = ()) -> None:
+        super().__init__(allowed_targets)
+        # set once a lookup is in progress
+        self.started = Event()
+        # whether a lookup that is cancelled returns its records anyway
+        self.ignore_cancellation = False
+        # while set, a lookup that is cancelled does not end
+        self.stuck = Event()
+
+    async def _lookup_txt(self, domain_name: str) -> list[str]:
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # like a real lookup, clean up before giving in to the cancellation
+            await asyncio.sleep(0.05)
+            while self.stuck.is_set():
+                await asyncio.sleep(0.001)
+            if not self.ignore_cancellation:
+                raise
+        return await super()._lookup_txt(domain_name)
+
+
+def _blocked_connect(
+    credentials: FakeCredentials, client: FakeAlloyDBClient
+) -> tuple[Connector, Thread, list]:
+    """Starts a connect through a DNS name on another thread, and waits until
+    it is looking up the name, which blocks. Returns the connector, the
+    thread, and a list that receives the connection or the error that the
+    connect ends with."""
+    connector = Connector(
+        credentials,
+        resolver=_BlockingDnsResolver,
+        dns_allowed_targets=TEST_ALLOWED_TARGETS,
+    )
+    connector._client = client
+    connector._resolver.records = [INSTANCE_URI]
+    outcome: list = []
+
+    def connect() -> None:
+        try:
+            outcome.append(
+                connector.connect(
+                    WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d"
+                )
+            )
+        except BaseException as e:
+            outcome.append(e)
+
+    # a daemon thread, so that a connect that never returns fails its test
+    # without keeping the test run from ending
+    thread = Thread(target=connect, daemon=True)
+    thread.start()
+    assert connector._resolver.started.wait(5)
+    return connector, thread, outcome
+
+
+@pytest.mark.parametrize("ignore_cancellation", [False, True])
+def test_close_fails_connect_that_is_looking_up_dns_name(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+    ignore_cancellation: bool,
+) -> None:
+    """Closing the connector stops its event loop. A connect that is waiting
+    for a DNS lookup at that point must fail, rather than never return. The
+    same goes for a lookup that returns although it was cancelled."""
+    connector, thread, outcome = _blocked_connect(credentials, fake_client)
+    connector._resolver.ignore_cancellation = ignore_cancellation
+
+    connector.close()
+
+    thread.join(5)
+    assert not thread.is_alive()
+    (error,) = outcome
+    assert isinstance(error, ClosedConnectorError)
+    assert error.args[0] == (
+        "Connection attempt failed because the connector was closed while the "
+        "instance was being resolved."
+    )
+    # no connection info cache was created, whose refresh nothing would stop
+    assert connector._cache == {}
+    assert connector._resolving == set()
+
+
+def test_close_does_not_wait_for_dns_lookup_that_does_not_end(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """A lookup that is slow to give in to its cancellation must not hold up
+    closing the connector, which waits for it for a limited time only."""
+    connector, thread, outcome = _blocked_connect(credentials, fake_client)
+    connector._resolver.stuck.set()
+    try:
+        with patch(
+            "google.cloud.alloydbconnector.connector._CANCEL_RESOLVE_TIMEOUT", 0.01
+        ):
+            # close_async by itself leaves the event loop running, so that
+            # the lookup can still end afterwards
+            asyncio.run_coroutine_threadsafe(
+                connector.close_async(), connector._loop
+            ).result(2)
+        assert thread.is_alive()
+    finally:
+        connector._resolver.stuck.clear()
+        thread.join(5)
+        connector.close()
+    assert not thread.is_alive()
+    (error,) = outcome
+    assert isinstance(error, ClosedConnectorError)
+
+
+def test_connect_cancelled_during_dns_lookup_stays_cancelled(
+    credentials: FakeCredentials, fake_client: FakeAlloyDBClient
+) -> None:
+    """Only closing the connector turns the cancellation of a DNS lookup into
+    a ClosedConnectorError. A connect that is cancelled for another reason
+    is cancelled."""
+
+    async def start_connect() -> asyncio.Task:
+        return asyncio.create_task(
+            connector.connect_async(
+                WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d"
+            )
+        )
+
+    with Connector(
+        credentials,
+        resolver=_BlockingDnsResolver,
+        dns_allowed_targets=TEST_ALLOWED_TARGETS,
+    ) as connector:
+        connector._client = fake_client
+        task = asyncio.run_coroutine_threadsafe(
+            start_connect(), connector._loop
+        ).result(5)
+        assert connector._resolver.started.wait(5)
+
+        connector._loop.call_soon_threadsafe(task.cancel)
+
+        assert _eventually(task.done)
+        assert task.cancelled()
+        assert connector._resolving == set()
+
+
+def test_connect_async_fails_without_dns_lookup_while_close_runs(
+    credentials: FakeCredentials,
+) -> None:
+    """A connect queued just before close_async runs must fail immediately on
+    the event loop, rather than creating a client or starting a DNS lookup
+    after close_async stopped cancelling lookups."""
+    close_started = Event()
+    finish_close = Event()
+
+    class SlowToCloseCache:
+        async def close(self) -> None:
+            close_started.set()
+            while not finish_close.is_set():
+                await asyncio.sleep(0.001)
+
+    connector = Connector(
+        credentials,
+        resolver=_BlockingDnsResolver,
+        dns_allowed_targets=TEST_ALLOWED_TARGETS,
+    )
+    connector._cache[INSTANCE_URI] = SlowToCloseCache()  # type: ignore[assignment]
+    close_future = asyncio.run_coroutine_threadsafe(
+        connector.close_async(), connector._loop
+    )
+    try:
+        assert close_started.wait(5)
+        with pytest.raises(ClosedConnectorError) as exc_info:
+            asyncio.run_coroutine_threadsafe(
+                connector.connect_async(
+                    WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d"
+                ),
+                connector._loop,
+            ).result(2)
+        assert (
+            exc_info.value.args[0]
+            == "Connection attempt failed because the connector has already been closed."
+        )
+        assert connector._client is None
+        assert connector._resolver.lookups == []
+        assert connector._resolving == set()
+    finally:
+        finish_close.set()
+        close_future.result(5)
+        connector.close()
+
+
+@pytest.mark.parametrize("ignore_cancellation", [False, True])
+def test_close_uncancels_connect_async_task_during_dns_lookup(
+    credentials: FakeCredentials,
+    fake_client: FakeAlloyDBClient,
+    ignore_cancellation: bool,
+) -> None:
+    """Converting close_async's cancellation into ClosedConnectorError must
+    not leave a pending cancellation count on the caller's task, even when
+    close_async is called twice concurrently."""
+    connector = Connector(
+        credentials,
+        resolver=_BlockingDnsResolver,
+        dns_allowed_targets=TEST_ALLOWED_TARGETS,
+    )
+    connector._client = fake_client
+    connector._resolver.records = [INSTANCE_URI]
+    connector._resolver.ignore_cancellation = ignore_cancellation
+
+    async def run() -> tuple[int, bool]:
+        task = asyncio.current_task()
+        assert task is not None
+        try:
+            await connector.connect_async(
+                WRITE_ENDPOINT, "pg8000", user="u", password="p", db="d"
+            )
+        except ClosedConnectorError:
+            return task.cancelling(), True
+        return task.cancelling(), False
+
+    try:
+        future = asyncio.run_coroutine_threadsafe(run(), connector._loop)
+        assert connector._resolver.started.wait(5)
+
+        close_1 = asyncio.run_coroutine_threadsafe(
+            connector.close_async(), connector._loop
+        )
+        close_2 = asyncio.run_coroutine_threadsafe(
+            connector.close_async(), connector._loop
+        )
+        close_1.result(5)
+        close_2.result(5)
+        cancelling, raised = future.result(5)
+        assert raised is True
+        assert cancelling == 0
+    finally:
+        connector.close()
+
+
+async def test_shutdown_socket_keeps_tls_state(
+    tls_server: FakeTLSServer, conn_info: ConnectionInfo
+) -> None:
+    """A driver may be writing to the socket on another thread while its
+    connection is shut down. An SSLSocket that has dropped its TLS state
+    sends what it is given unencrypted, so the TLS state must stay: a write
+    then fails, because the TCP connection underneath is shut down."""
+    tls_server.keep_open = True
+    context = await conn_info.create_ssl_context()
+
+    def connect() -> ssl.SSLSocket:
+        return context.wrap_socket(
+            socket.create_connection(("127.0.0.1", tls_server.port)),
+            server_hostname="127.0.0.1",
+        )
+
+    # The server runs on the event loop of the test, which the client must
+    # therefore not block. Keep the peer open so shutdown() runs on a live
+    # connection rather than racing a peer close (which returns ENOTCONN on
+    # macOS).
+    sock = await asyncio.to_thread(connect)
+    try:
+        assert isinstance(sock, ssl.SSLSocket)
+        with _recording_shutdowns() as shut_down:
+            _shutdown_socket(sock)
+
+        assert shut_down == [sock]
+        assert sock._sslobj is not None
+        with pytest.raises(OSError):
+            sock.sendall(b"query")
+    finally:
+        sock.close()
+
+
+def test_shutdown_socket_leaves_socket_open() -> None:
+    """The driver that owns the socket may be using it on another thread,
+    inside the TLS library. Closing the socket here would free its file
+    descriptor for reuse while that thread can still write to it."""
+    sock, peer = socket.socketpair()
+    try:
+        _shutdown_socket(sock)
+
+        assert sock.fileno() != -1
+        # the other end sees the connection close
+        peer.settimeout(5)
+        assert peer.recv(1) == b""
+    finally:
+        sock.close()
+        peer.close()
+
+
+async def test_shutdown_socket_ends_blocked_read_of_tls_socket(
+    tls_server: FakeTLSServer, conn_info: ConnectionInfo
+) -> None:
+    """A driver that is waiting for the instance to answer is blocked reading
+    from the socket, inside the TLS library. Shutting down the connection
+    ends that read, and leaves the socket for the driver to close."""
+    tls_server.keep_open = True
+    context = await conn_info.create_ssl_context()
+
+    def connect() -> ssl.SSLSocket:
+        return context.wrap_socket(
+            socket.create_connection(("127.0.0.1", tls_server.port)),
+            server_hostname="127.0.0.1",
+        )
+
+    # The server runs on the event loop of the test, which the client must
+    # therefore not block.
+    sock = await asyncio.to_thread(connect)
+    outcome: list = []
+
+    def read() -> None:
+        try:
+            outcome.append(sock.recv(1))
+        except OSError as e:
+            outcome.append(e)
+
+    reader = Thread(target=read, daemon=True)
+    reader.start()
+    try:
+        # let the read block: the server sends nothing
+        await asyncio.sleep(0.1)
+        assert reader.is_alive()
+
+        _shutdown_socket(sock)
+
+        await asyncio.to_thread(reader.join, 5)
+        assert not reader.is_alive()
+        # The read reports the end of the connection, or the error that the
+        # TLS library ran into when it tried to answer it.
+        (result,) = outcome
+        assert result == b"" or isinstance(result, OSError)
+        assert sock.fileno() != -1
+    finally:
+        # ends the read if the test did not
+        try:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        except OSError:
+            pass
+        sock.close()
+
+
+def test_shutdown_socket_ends_connection_with_open_file_object() -> None:
+    """pg8000 reads and writes through a file object made from the socket.
+    Its next write must fail."""
+    sock, peer = socket.socketpair()
+    try:
+        file = sock.makefile("rwb")
+
+        _shutdown_socket(sock)
+
+        peer.settimeout(5)
+        assert peer.recv(1) == b""
+        with pytest.raises(OSError):
+            file.write(b"query")
+            file.flush()
+    finally:
+        sock.close()
+        peer.close()
+
+
+def test_shutdown_socket_ends_psycopg_proxy() -> None:
+    """psycopg is connected through two threads that copy between a local
+    socket and the socket to the instance. Once the connection to the
+    instance is shut down, both threads end and close both sockets, so that
+    psycopg sees its connection close."""
+    remote, instance_end = socket.socketpair()
+    local, psycopg_end = socket.socketpair()
+    instance_end.settimeout(5)
+    psycopg_end.settimeout(5)
+    proxy = Thread(target=_psycopg_proxy, args=(local, remote), daemon=True)
+    proxy.start()
+    try:
+        # the proxy copies in both directions
+        psycopg_end.sendall(b"query")
+        assert instance_end.recv(5) == b"query"
+        instance_end.sendall(b"rows")
+        assert psycopg_end.recv(4) == b"rows"
+
+        _shutdown_socket(remote)
+
+        # the instance sees the connection close, and closes its end
+        assert instance_end.recv(1) == b""
+        instance_end.close()
+        assert psycopg_end.recv(1) == b""
+        proxy.join(5)
+        assert not proxy.is_alive()
+        # the proxy, which owns the sockets, has closed them
+        assert remote.fileno() == -1
+        assert local.fileno() == -1
+    finally:
+        instance_end.close()
+        psycopg_end.close()
+
+
+def test_shutdown_socket_records_closed_connection() -> None:
+    """The driver may not close the socket for a long time, e.g. when the
+    connection sits unused in a pool, so the closed connection is recorded
+    when its connection is shut down."""
+    sock, peer = socket.socketpair()
+    try:
+        mr = _RecordingMetricRecorder()
+        instrumented_sock = InstrumentedSocket(sock, mr, TelemetryAttributes())
+        instrumented_sock.record_open_connection()
+
+        _shutdown_socket(instrumented_sock)
+
+        assert mr.closed_calls == 1
+        assert sock.fileno() != -1
+        peer.settimeout(5)
+        assert peer.recv(1) == b""
+        # the driver closing the socket later is not recorded a second time
+        instrumented_sock.close()
+        assert mr.closed_calls == 1
+        assert sock.fileno() == -1
+    finally:
+        peer.close()
+
+
+def test_shutdown_socket_tolerates_closed_socket() -> None:
+    """The driver may have closed the socket by the time its connection is
+    shut down."""
+    sock, peer = socket.socketpair()
+    peer.close()
+    sock.close()
+
+    _shutdown_socket(sock)
+
+    assert sock.fileno() == -1
+
+
+def test_shutdown_socket_shuts_down_socket_like_object() -> None:
+    sock = MagicMock()
+
+    _shutdown_socket(sock)
+
+    sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+    sock.close.assert_not_called()

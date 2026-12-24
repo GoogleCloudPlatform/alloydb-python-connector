@@ -29,7 +29,9 @@ from types import TracebackType
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
+from typing import Iterable
 from typing import Optional
+from typing import cast
 
 from google.auth import default
 from google.auth.credentials import Scoped
@@ -38,6 +40,7 @@ from google.auth.credentials import with_scopes_if_required
 from google.auth.transport import requests
 import google.cloud.alloydb_connectors_v1.proto.resources_pb2 as connectorspb
 from google.cloud.alloydbconnector.client import AlloyDBClient
+from google.cloud.alloydbconnector.dns_watcher import DnsWatcher
 from google.cloud.alloydbconnector.enums import IPTypes
 from google.cloud.alloydbconnector.enums import RefreshStrategy
 from google.cloud.alloydbconnector.exceptions import ClosedConnectorError
@@ -46,6 +49,10 @@ from google.cloud.alloydbconnector.instrumented_socket import InstrumentedSocket
 from google.cloud.alloydbconnector.lazy import LazyRefreshCache
 import google.cloud.alloydbconnector.pg8000 as pg8000
 import google.cloud.alloydbconnector.psycopg as psycopg
+from google.cloud.alloydbconnector.resolver import DefaultResolver
+from google.cloud.alloydbconnector.resolver import DialTarget
+from google.cloud.alloydbconnector.resolver import DnsResolver
+from google.cloud.alloydbconnector.resolver import _build_resolver
 from google.cloud.alloydbconnector.static import StaticConnectionInfoCache
 from google.cloud.alloydbconnector.telemetry import DIAL_CACHE_ERROR
 from google.cloud.alloydbconnector.telemetry import DIAL_MDX_ERROR
@@ -100,6 +107,46 @@ def _record_safely(record: Callable[..., None], *args: Any) -> None:
         logger.debug(f"Failed to record a dial metric: {e}")
 
 
+def _shutdown_socket(sock: Any) -> None:
+    """End the connection of a socket that a database driver owns, from
+    outside the driver.
+
+    The driver may be using the socket on another thread, so the connection
+    is shut down and the socket is left open:
+
+    - Shutting down the TCP connection ends it for both sides, and wakes up
+      a thread that is blocked reading from the socket. The driver then
+      fails with a closed connection, and closes the socket itself.
+    - SSLSocket.shutdown() and SSLSocket.close() both drop the TLS state
+      before they act on the connection, and a write that lands in between
+      is sent unencrypted. Shutting down the TCP connection underneath makes
+      any such write fail instead.
+    - Closing the socket would free its file descriptor, while a thread that
+      was woken up inside the TLS library may still write to it. That write
+      would go to whatever another thread has opened with the same
+      descriptor in the meantime.
+    """
+    tls_sock = sock._sock if isinstance(sock, InstrumentedSocket) else sock
+    try:
+        if isinstance(tls_sock, socket.socket):
+            socket.socket.shutdown(tls_sock, socket.SHUT_RDWR)
+        else:
+            tls_sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        # the socket is already closed or disconnected
+        pass
+    if isinstance(sock, InstrumentedSocket):
+        # The driver may not close the socket for a long time, e.g. when the
+        # connection sits unused in a pool.
+        sock.record_closed_connection()
+
+
+def _socket_closed(sock: Any) -> bool:
+    """Report whether a socket handed to a database driver is closed."""
+    closed: bool = sock.fileno() == -1
+    return closed
+
+
 # the port the AlloyDB server-side proxy receives connections on
 SERVER_PROXY_PORT = 5433
 # the maximum amount of time to wait before aborting a metadata exchange
@@ -116,6 +163,13 @@ _LOOP_START_TIMEOUT = 10
 
 _DEFAULT_ALLOYDB_API_ENDPOINT = "alloydb.googleapis.com"
 _ALLOYDB_HOST_TEMPLATE = "alloydb.{universe_domain}"
+_CLOSED_WHILE_RESOLVING = (
+    "Connection attempt failed because the connector was closed while the "
+    "instance was being resolved."
+)
+# The longest that closing the connector waits, in seconds, for the connects
+# that it cancels while they resolve their instance.
+_CANCEL_RESOLVE_TIMEOUT = 1
 
 
 class Connector(_TelemetryMixin):
@@ -174,6 +228,35 @@ class Connector(_TelemetryMixin):
             disable the internal metric export, which is useful in
             environments where outbound metric exporting is restricted.
             Default: True.
+        resolver (type[DefaultResolver] | type[DnsResolver] | None): The class
+            used to resolve the instance passed to connect. Defaults to None,
+            which selects DnsResolver when dns_allowed_targets is provided and
+            DefaultResolver otherwise. Passing DnsResolver requires at least
+            one target in dns_allowed_targets.
+            Default: None
+        failover_period (float): The time in seconds between checks of the
+            TXT record of each DNS name passed to connect (see
+            dns_allowed_targets). When the record points to a different
+            instance, for example after a switchover or failover, the
+            connections made through that name are closed so that connection
+            pools reconnect to the new instance. A period of 0 disables the
+            check. Has no effect without dns_allowed_targets.
+            Default: 30
+        dns_allowed_targets (Iterable[str] | None): Enables connecting through
+            a DNS name (such as an AlloyDB write endpoint whose TXT record
+            holds an instance URI) in addition to an instance URI, and limits
+            the instances that a DNS name may resolve to. Each target is a
+            project URI (projects/<PROJECT>), a cluster URI
+            (projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>), or an
+            instance URI
+            (projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>).
+            AlloyDB write endpoint TXT records name the project by its number
+            (e.g. projects/123456789/...), not its ID, and targets are
+            compared exactly, so they must also use the project number.
+            The server certificate of the instance is verified against the DNS
+            name. Instance URIs passed directly to connect are not restricted.
+            Raises ValueError if empty or if any target is malformed.
+            Default: None
     """
 
     def __init__(
@@ -189,7 +272,16 @@ class Connector(_TelemetryMixin):
         static_conn_info: Optional[io.TextIOBase] = None,
         universe_domain: Optional[str] = None,
         enable_builtin_telemetry: bool = True,
+        resolver: Optional[type[DefaultResolver] | type[DnsResolver]] = None,
+        failover_period: float = 30,
+        dns_allowed_targets: Optional[Iterable[str]] = None,
     ) -> None:
+        if not failover_period >= 0:
+            raise ValueError(
+                "Arg `failover_period` must be a non-negative number of "
+                f"seconds, got {failover_period}."
+            )
+        self._resolver = _build_resolver(resolver, dns_allowed_targets)
         self._cache: dict[str, CacheTypes] = {}
         # initialize default params
         self._quota_project = quota_project
@@ -250,6 +342,11 @@ class Connector(_TelemetryMixin):
         )
         self._client: Optional[AlloyDBClient] = None
         self._static_conn_info = static_conn_info
+        self._dns_watcher = DnsWatcher(
+            self._resolver, failover_period, _shutdown_socket, _socket_closed
+        )
+        # the connect_async tasks that are resolving the instance to connect to
+        self._resolving: set[asyncio.Task[Any]] = set()
         self._closed = False
         # built-in telemetry
         self._init_telemetry(
@@ -300,6 +397,11 @@ class Connector(_TelemetryMixin):
         Args:
             instance_uri (str): The instance URI of the AlloyDB instance.
                 ex. projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>
+                If the Connector was created with dns_allowed_targets, this
+                may also be a DNS name (such as an AlloyDB write endpoint)
+                whose TXT record holds the URI of an allowed instance. A DNS
+                name that cannot be resolved to an allowed instance raises
+                DnsResolutionError.
             driver (str): A string representing the database driver to connect with.
                 Supported drivers are pg8000.
             **kwargs: Pass in any database driver-specific arguments needed
@@ -329,6 +431,11 @@ class Connector(_TelemetryMixin):
         Args:
             instance_uri (str): The instance URI of the AlloyDB instance.
                 ex. projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>
+                If the Connector was created with dns_allowed_targets, this
+                may also be a DNS name (such as an AlloyDB write endpoint)
+                whose TXT record holds the URI of an allowed instance. A DNS
+                name that cannot be resolved to an allowed instance raises
+                DnsResolutionError.
             driver (str): A string representing the database driver to connect with.
                 Supported drivers are pg8000.
             **kwargs: Pass in any database driver-specific arguments needed
@@ -337,6 +444,14 @@ class Connector(_TelemetryMixin):
         Returns:
             connection: A DBAPI connection to the specified AlloyDB instance.
         """
+        if self._closed:
+            # Checked on the event loop as well as in connect(), so that a
+            # connect queued just before close_async() ran does not start a
+            # client or a DNS lookup after close_async() stopped cancelling
+            # them.
+            raise ClosedConnectorError(
+                "Connection attempt failed because the connector has already been closed."
+            )
         if self._client is None:
             # lazy init client as it has to be initialized in async context
             self._client = AlloyDBClient(
@@ -349,6 +464,16 @@ class Connector(_TelemetryMixin):
             )
         enable_iam_auth = kwargs.pop("enable_iam_auth", self._enable_iam_auth)
 
+        # Like the Go connector, dial latency includes the time taken to
+        # resolve a DNS name.
+        start_time = time.monotonic()
+        target = await self._resolve(instance_uri)
+        # the DNS name the instance was resolved from, if any
+        domain_name = target.domain_name
+        instance_uri = target.instance_uri
+        if domain_name:
+            logger.debug(f"['{instance_uri}']: Resolved domain name {domain_name}")
+
         mr = self._metric_recorder(instance_uri)
 
         attrs = TelemetryAttributes(
@@ -360,7 +485,6 @@ class Connector(_TelemetryMixin):
                 else REFRESH_AHEAD_TYPE
             ),
         )
-        start_time = time.monotonic()
 
         # use existing connection info if possible
         if attrs.cache_hit:
@@ -435,6 +559,13 @@ class Connector(_TelemetryMixin):
                     await conn_info.create_ssl_context(),
                     enable_iam_auth,
                 )
+                if domain_name:
+                    # Passed only when connecting through a DNS name, so that
+                    # an override of metadata_exchange that predates this
+                    # argument keeps working for instance URIs.
+                    metadata_partial = partial(
+                        metadata_partial, server_name=domain_name
+                    )
                 # The executor runs the TCP, TLS and metadata exchange phases.
                 # A cancellation while waiting on it cannot tell which one it
                 # interrupted, so it is counted against the first.
@@ -483,7 +614,50 @@ class Connector(_TelemetryMixin):
         # the way out, which would otherwise leave open_connections negative.
         if instrumented_sock is not None:
             instrumented_sock.record_open_connection()
+        if domain_name:
+            # Track the socket handed to the driver, so that ending its
+            # connection when the DNS name points to a different instance
+            # also records the closed connection.
+            self._dns_watcher.add(domain_name, instrumented_sock or sock, instance_uri)
         return conn
+
+    async def _resolve(self, instance_uri: str) -> DialTarget:
+        """Resolves the instance to connect to, which takes a DNS lookup when
+        it is given as a DNS name.
+
+        The event loop stops when the connector is closed, and a connect that
+        is still waiting for a DNS lookup would then never return. close_async
+        therefore cancels the tasks that are resolving an instance, and their
+        connects fail with a ClosedConnectorError.
+        """
+        # connect_async always runs in a task
+        task = cast("asyncio.Task[Any]", asyncio.current_task())
+        self._resolving.add(task)
+        try:
+            target = await self._resolver.resolve(instance_uri)
+        except asyncio.CancelledError:
+            if self._closed:
+                # Account for the cancellation that close_async sent, so that
+                # a caller awaiting connect_async directly does not keep a
+                # pending cancel count on its task.
+                if hasattr(task, "uncancel"):
+                    task.uncancel()
+                raise ClosedConnectorError(_CLOSED_WHILE_RESOLVING) from None
+            # the connect was cancelled for another reason
+            raise
+        except Exception as e:
+            logger.debug(f"['{instance_uri}']: Failed to resolve instance: {e}")
+            raise
+        finally:
+            self._resolving.discard(task)
+        if self._closed:
+            # The connector was closed, and the lookup returned all the same.
+            # Before Python 3.12, asyncio.wait_for lets a lookup ignore its
+            # cancellation when the answer arrives at the same time.
+            if hasattr(task, "uncancel"):
+                task.uncancel()
+            raise ClosedConnectorError(_CLOSED_WHILE_RESOLVING)
+        return target
 
     def metadata_exchange(
         self,
@@ -491,6 +665,7 @@ class Connector(_TelemetryMixin):
         ip_address: str,
         ctx: ssl.SSLContext,
         enable_iam_auth: bool,
+        server_name: str = "",
     ) -> ssl.SSLSocket:
         """
         Sends metadata about the connection prior to the database
@@ -518,6 +693,8 @@ class Connector(_TelemetryMixin):
             ctx (ssl.SSLContext): Context used to create a TLS connection
                 with AlloyDB instance ssl certificates.
             enable_iam_auth (bool): Flag to enable IAM database authentication.
+            server_name (str): The name to verify the server certificate
+                against. Defaults to the IP address being connected to.
 
         Returns:
             sock (ssl.SSLSocket): mTLS/SSL socket connected to AlloyDB Proxy server.
@@ -531,7 +708,14 @@ class Connector(_TelemetryMixin):
             # wrap_socket detaches raw_sock and closes the file descriptor
             # itself if the handshake fails, so there is nothing to clean up
             # here.
-            sock = ctx.wrap_socket(raw_sock, server_hostname=ip_address)
+            #
+            # The private IP, public IP and PSC DNS name all appear in the
+            # server certificate as SANs, so the certificate is verified
+            # against the address being connected to. When connecting through
+            # a DNS name (e.g. a write endpoint), the certificate also carries
+            # that DNS name as a SAN, so it is verified against the DNS name
+            # instead.
+            sock = ctx.wrap_socket(raw_sock, server_hostname=server_name or ip_address)
         except Exception as e:
             _tag_dial_phase(e, DIAL_TLS_ERROR)
             raise
@@ -685,5 +869,24 @@ class Connector(_TelemetryMixin):
     async def close_async(self) -> None:
         """Helper function to cancel RefreshAheadCaches' tasks
         and close client."""
+        # Set before anything is awaited, so that a connect that is looking up
+        # a DNS name finds the connector closed.
+        self._closed = True
+        # The event loop stops once the connector is closed. A connect that is
+        # still resolving its instance would then never return, so it is made
+        # to fail instead.
+        resolving = list(self._resolving)
+        # Cleared before awaiting so that a second close_async call does not
+        # cancel the same task twice.
+        self._resolving.clear()
+        for task in resolving:
+            task.cancel()
+        if resolving:
+            # The wait is bounded: a lookup that is slow to give in to its
+            # cancellation must not hold up closing the connector.
+            await asyncio.wait(resolving, timeout=_CANCEL_RESOLVE_TIMEOUT)
+        # Stops checking DNS names. The connections made through them stay
+        # open.
+        await self._dns_watcher.stop()
         await asyncio.gather(*[cache.close() for cache in self._cache.values()])
         await self._shutdown_telemetry()

@@ -6,3 +6,7 @@ export ALLOYDB_INSTANCE_IP="some-IP-address"
 export ALLOYDB_IAM_USER="some-user@my-project.iam"
 export ALLOYDB_IMPERSONATED_USER="some-impersonated-IAM-user"
 export ALLOYDB_PSC_INSTANCE_URI="projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>"
+export ALLOYDB_PSA_WRITE_ENDPOINT="some-write-endpoint.global.alloydb-psa.goog"
+# Allowed target for the write endpoint's TXT record. Write endpoint TXT records
+# name the project by number, so use the project number here.
+export ALLOYDB_PSA_WRITE_ENDPOINT_TARGET="projects/<PROJECT_NUMBER>"

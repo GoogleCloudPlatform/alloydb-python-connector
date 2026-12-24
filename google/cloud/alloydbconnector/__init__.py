@@ -15,12 +15,16 @@ from google.cloud.alloydbconnector.async_connector import AsyncConnector
 from google.cloud.alloydbconnector.connector import Connector
 from google.cloud.alloydbconnector.enums import IPTypes
 from google.cloud.alloydbconnector.enums import RefreshStrategy
+from google.cloud.alloydbconnector.resolver import DefaultResolver
+from google.cloud.alloydbconnector.resolver import DnsResolver
 from google.cloud.alloydbconnector.version import __version__
 
 __all__ = [
     "__version__",
     "Connector",
     "AsyncConnector",
+    "DefaultResolver",
+    "DnsResolver",
     "IPTypes",
     "RefreshStrategy",
 ]

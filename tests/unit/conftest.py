@@ -13,18 +13,25 @@
 # limitations under the License.
 
 import asyncio
+import os
 import socket
 import ssl
 from threading import Thread
+from typing import Any
+from typing import AsyncIterator
+from typing import Optional
 
 from aiofiles.tempfile import TemporaryDirectory
 from mocks import FakeAlloyDBClient
 from mocks import FakeCredentials
 from mocks import FakeInstance
+from mocks import FakeTLSServer
 from mocks import metadata_exchange
 import pytest
 
+from google.cloud.alloydbconnector.connection_info import ConnectionInfo
 from google.cloud.alloydbconnector.utils import _write_to_file
+from google.cloud.alloydbconnector.utils import generate_keys
 
 DELAY = 1.0
 
@@ -85,6 +92,12 @@ async def start_proxy_server(instance: FakeInstance) -> None:
                 tmpdir, server, [server, root], instance.server_key
             )
             context.load_cert_chain(cert_chain_filename, key_filename)
+        # A connection that a client shut down cleanly stays in the TIME_WAIT
+        # state on this port for about a minute, also after the test run ends.
+        # Without this option, a test run that starts in that minute cannot
+        # bind the port.
+        if os.name == "posix":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         # bind socket to AlloyDB proxy server port on localhost
         sock.bind((ip_address, port))
         # listen for incoming connections
@@ -92,7 +105,12 @@ async def start_proxy_server(instance: FakeInstance) -> None:
 
         with context.wrap_socket(sock, server_side=True) as ssock:
             while True:
-                conn, _ = ssock.accept()
+                try:
+                    conn, _ = ssock.accept()
+                except (ssl.SSLError, ConnectionError):
+                    # A client that rejects the server certificate fails the
+                    # handshake. Keep serving the tests that follow.
+                    continue
                 metadata_exchange(conn)
                 conn.sendall(instance.name.encode("utf-8"))
                 conn.close()
@@ -112,3 +130,53 @@ def proxy_server(fake_instance: FakeInstance) -> None:
     )
     thread.start()
     thread.join(DELAY)  # add a delay to allow the proxy server to start
+
+
+@pytest.fixture
+async def conn_info(fake_instance: FakeInstance) -> ConnectionInfo:
+    """Connection info with a client certificate that the fake instance
+    issued."""
+    keys = asyncio.create_task(generate_keys())
+    return await FakeAlloyDBClient(fake_instance).get_connection_info(
+        fake_instance.project,
+        fake_instance.region,
+        fake_instance.cluster,
+        fake_instance.name,
+        keys,
+    )
+
+
+@pytest.fixture
+async def tls_server(fake_instance: FakeInstance) -> AsyncIterator[FakeTLSServer]:
+    """Run a local server that presents the server certificate of the fake
+    instance. It closes each connection once its TLS handshake is done, or,
+    with keep_open set, once the client has ended it."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    root, _, server_cert = fake_instance.get_pem_certs()
+    async with TemporaryDirectory() as tmpdir:
+        _, cert_chain_filename, key_filename = await _write_to_file(
+            tmpdir, server_cert, [server_cert, root], fake_instance.server_key
+        )
+        context.load_cert_chain(cert_chain_filename, key_filename)
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        # called once the TLS handshake with a client is done
+        fake_server.handshakes += 1
+        if fake_server.keep_open:
+            try:
+                await reader.read()
+            except (OSError, ssl.SSLError):
+                pass
+        writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0, ssl=context)
+    fake_server = FakeTLSServer(port=server.sockets[0].getsockname()[1])
+
+    def record_server_name(_: Any, server_name: Optional[str], __: Any) -> None:
+        fake_server.server_names.append(server_name)
+
+    context.sni_callback = record_server_name
+    yield fake_server
+    server.close()
+    await server.wait_closed()

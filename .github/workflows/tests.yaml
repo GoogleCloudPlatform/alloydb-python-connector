@@ -167,6 +167,8 @@ jobs:
             ALLOYDB_IAM_USER:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PYTHON_IAM_USER
             ALLOYDB_INSTANCE_IP:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_INSTANCE_IP
             ALLOYDB_PSC_INSTANCE_URI:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PSC_INSTANCE_URI
+            ALLOYDB_PSA_WRITE_ENDPOINT:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PSA_WRITE_ENDPOINT
+            ALLOYDB_PSA_WRITE_ENDPOINT_TARGET:${{ vars.GOOGLE_CLOUD_PROJECT }}/ALLOYDB_PSA_WRITE_ENDPOINT_TARGET
 
       - name: Run tests
         env:
@@ -177,6 +179,8 @@ jobs:
           ALLOYDB_INSTANCE_IP: "${{ steps.secrets.outputs.ALLOYDB_INSTANCE_IP }}"
           ALLOYDB_INSTANCE_URI: "${{ steps.secrets.outputs.ALLOYDB_INSTANCE_URI }}"
           ALLOYDB_PSC_INSTANCE_URI: "${{ steps.secrets.outputs.ALLOYDB_PSC_INSTANCE_URI }}"
+          ALLOYDB_PSA_WRITE_ENDPOINT: "${{ steps.secrets.outputs.ALLOYDB_PSA_WRITE_ENDPOINT }}"
+          ALLOYDB_PSA_WRITE_ENDPOINT_TARGET: "${{ steps.secrets.outputs.ALLOYDB_PSA_WRITE_ENDPOINT_TARGET }}"
         run: ./scripts/test_system.sh
 
       - name: FlakyBot (Linux)

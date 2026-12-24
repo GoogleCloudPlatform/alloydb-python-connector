@@ -15,9 +15,9 @@
 """Shared configuration for system tests.
 
 Most connector tests connect over public IP. Tests marked private_ip need
-network access to the instance's VPC (private IP, PSC and direct
-connections). Pass --skip-private-ip to skip them when running from outside
-the VPC.
+network access to the instance's VPC (private IP, PSC, write endpoint and
+direct connections). Pass --skip-private-ip to skip them when running from
+outside the VPC.
 """
 
 import pytest
@@ -28,7 +28,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--skip-private-ip",
         action="store_true",
         default=False,
-        help="Skip tests that need private network access (private IP, PSC, direct).",
+        help=(
+            "Skip tests that need private network access "
+            "(private IP, PSC, write endpoint, direct)."
+        ),
     )
 
 

@@ -255,6 +255,66 @@ connector.connect(INSTANCE_URI, "pg8000", ..., ip_type="PSC")
 
 Valid values: `"PRIVATE"` (default), `"PUBLIC"`, `"PSC"`.
 
+### Write Endpoint (DNS)
+
+Pass `dns_allowed_targets` to connect using an AlloyDB write endpoint DNS name
+(whose TXT record holds the target instance URI) in addition to an instance
+URI. Write endpoint DNS names only resolve from within the [VPC network][vpc]
+of the cluster.
+
+`dns_allowed_targets` lists the instances a DNS name may resolve to, so that a
+tampered or misconfigured DNS record cannot redirect connections to an
+unintended instance. Each target is an instance URI, a cluster URI (allowing
+any instance in the cluster), or a project URI (allowing any instance in the
+project):
+
+```text
+projects/PROJECT/locations/REGION/clusters/CLUSTER/instances/INSTANCE
+projects/PROJECT/locations/REGION/clusters/CLUSTER
+projects/PROJECT
+```
+
+AlloyDB write endpoint TXT records name the project by its **number** (for
+example, `projects/123456789/...`), not its ID. Targets are compared exactly, so
+they must also use the project number. Find it with
+`gcloud projects describe PROJECT_ID --format='value(projectNumber)'`, or check
+the record directly with `dig +short TXT <write-endpoint>` from within the VPC.
+
+When the TXT record points to an instance outside the allowed targets,
+`connect()` raises `DnsResolutionError`, and the periodic check leaves existing
+connections open. Instance URIs passed directly to `connect()` are not
+restricted.
+
+```python
+from google.cloud.alloydbconnector import Connector
+
+# AsyncConnector takes the same arguments
+connector = Connector(
+    dns_allowed_targets=[
+        "projects/123456789/locations/us-central1/clusters/my-cluster",
+    ],
+)
+
+# Pass the write endpoint DNS name in place of the instance URI
+connector.connect("my-endpoint.global.alloydb-psa.goog", "pg8000", ...)
+```
+
+The connector verifies the server certificate of the instance against the DNS
+name. A name that the certificate does not carry, such as a DNS alias of your
+own, is rejected.
+
+The connector re-checks the TXT record every 30 seconds (configurable with
+`failover_period`, in seconds; `0` disables the check), also with
+`refresh_strategy="lazy"`. When the record points to a different instance, the
+connector closes the connections made through that name so the connection pool
+can reconnect to the new primary. A statement that is running on such a
+connection fails. So does the next statement on an idle one, unless the pool
+tests a connection before it hands it out, as SQLAlchemy does with
+[`pool_pre_ping=True`][pre-ping].
+
+[vpc]: https://cloud.google.com/vpc/docs/vpc
+[pre-ping]: https://docs.sqlalchemy.org/en/20/core/pooling.html#disconnect-handling-pessimistic
+
 ### IAM Database Authentication
 
 Skip the password and authenticate using your IAM identity instead. First,

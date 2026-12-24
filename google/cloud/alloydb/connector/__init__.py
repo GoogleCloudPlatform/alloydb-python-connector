@@ -13,6 +13,8 @@
 # limitations under the License.
 from google.cloud.alloydbconnector import AsyncConnector
 from google.cloud.alloydbconnector import Connector
+from google.cloud.alloydbconnector import DefaultResolver
+from google.cloud.alloydbconnector import DnsResolver
 from google.cloud.alloydbconnector import IPTypes
 from google.cloud.alloydbconnector import RefreshStrategy
 from google.cloud.alloydbconnector import __version__
@@ -21,6 +23,8 @@ __all__ = [
     "__version__",
     "Connector",
     "AsyncConnector",
+    "DefaultResolver",
+    "DnsResolver",
     "IPTypes",
     "RefreshStrategy",
 ]

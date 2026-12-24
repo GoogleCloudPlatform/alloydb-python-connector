@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import asyncio
+from dataclasses import dataclass
+from dataclasses import field
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
@@ -23,6 +25,7 @@ import ssl
 import struct
 from typing import Any
 from typing import Callable
+from typing import Iterable
 from typing import Literal
 from typing import Optional
 from typing import Sequence
@@ -41,6 +44,11 @@ from google.cloud import alloydb_v1beta
 import google.cloud.alloydb_connectors_v1.proto.resources_pb2 as connectorspb
 from google.cloud.alloydbconnector.connection_info import ConnectionInfo
 from google.cloud.alloydbconnector.connector import _DEFAULT_UNIVERSE_DOMAIN
+from google.cloud.alloydbconnector.resolver import DnsResolver
+
+# The DNS name of a write endpoint. The certificate of the fake server carries
+# it as a SAN.
+WRITE_ENDPOINT = "my-endpoint.global.alloydb-psa.goog"
 
 
 class FakeCredentials:
@@ -179,6 +187,7 @@ def generate_cert(
                     x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
                     x509.IPAddress(ipaddress.ip_address("10.0.0.1")),
                     x509.DNSName("x.y.alloydb.goog."),
+                    x509.DNSName(WRITE_ENDPOINT),
                 ]
             ),
             critical=False,
@@ -476,6 +485,39 @@ class FakeConnectionInfo:
 
     async def close(self) -> None:
         self._close_called = True
+
+
+class FakeDnsResolver(DnsResolver):
+    """A DnsResolver that returns canned TXT records for any DNS name."""
+
+    def __init__(self, allowed_targets: Iterable[str] = ()) -> None:
+        super().__init__(allowed_targets)
+        self.records: list[str] = []
+        self.error: Optional[Exception] = None
+        # the DNS names that were looked up
+        self.lookups: list[str] = []
+
+    async def _lookup_txt(self, domain_name: str) -> list[str]:
+        self.lookups.append(domain_name)
+        if self.error is not None:
+            raise self.error
+        return self.records
+
+
+@dataclass
+class FakeTLSServer:
+    """A local server that presents the server certificate of a fake instance.
+    See the tls_server fixture."""
+
+    port: int
+    # The server name (SNI) that each client asked for, None if it did not
+    # ask for one.
+    server_names: list[Optional[str]] = field(default_factory=list)
+    # the number of TLS handshakes that completed
+    handshakes: int = 0
+    # Whether the server keeps a connection open until the client ends it,
+    # rather than closing it once the TLS handshake is done.
+    keep_open: bool = False
 
 
 def write_static_info(i: FakeInstance) -> io.StringIO:

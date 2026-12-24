@@ -22,6 +22,7 @@ import time
 from types import TracebackType
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import Iterable
 from typing import Optional
 
 import google.auth
@@ -30,11 +31,15 @@ from google.auth.credentials import with_scopes_if_required
 import google.auth.transport.requests
 import google.cloud.alloydbconnector.asyncpg as asyncpg
 from google.cloud.alloydbconnector.client import AlloyDBClient
+from google.cloud.alloydbconnector.dns_watcher import DnsWatcher
 from google.cloud.alloydbconnector.enums import IPTypes
 from google.cloud.alloydbconnector.enums import RefreshStrategy
 from google.cloud.alloydbconnector.exceptions import ClosedConnectorError
 from google.cloud.alloydbconnector.instance import RefreshAheadCache
 from google.cloud.alloydbconnector.lazy import LazyRefreshCache
+from google.cloud.alloydbconnector.resolver import DefaultResolver
+from google.cloud.alloydbconnector.resolver import DnsResolver
+from google.cloud.alloydbconnector.resolver import _build_resolver
 from google.cloud.alloydbconnector.telemetry import DIAL_CACHE_ERROR
 from google.cloud.alloydbconnector.telemetry import DIAL_SUCCESS
 from google.cloud.alloydbconnector.telemetry import DIAL_TCP_ERROR
@@ -58,6 +63,21 @@ logger = logging.getLogger(name=__name__)
 
 _DEFAULT_ALLOYDB_API_ENDPOINT = "alloydb.googleapis.com"
 _ALLOYDB_HOST_TEMPLATE = "alloydb.{universe_domain}"
+_CLOSED_WHILE_RESOLVING = (
+    "Connection attempt failed because the connector was closed while the "
+    "instance was being resolved."
+)
+
+
+def _terminate(conn: Any) -> None:
+    """Close an asyncpg connection without waiting for pending data."""
+    conn.terminate()
+
+
+def _is_closed(conn: Any) -> bool:
+    """Report whether an asyncpg connection is closed."""
+    closed: bool = conn.is_closed()
+    return closed
 
 
 def _is_server_rejection(e: Exception) -> bool:
@@ -126,6 +146,35 @@ class AsyncConnector(_TelemetryMixin):
             disable the internal metric export, which is useful in
             environments where outbound metric exporting is restricted.
             Default: True.
+        resolver (type[DefaultResolver] | type[DnsResolver] | None): The class
+            used to resolve the instance passed to connect. Defaults to None,
+            which selects DnsResolver when dns_allowed_targets is provided and
+            DefaultResolver otherwise. Passing DnsResolver requires at least
+            one target in dns_allowed_targets.
+            Default: None
+        failover_period (float): The time in seconds between checks of the
+            TXT record of each DNS name passed to connect (see
+            dns_allowed_targets). When the record points to a different
+            instance, for example after a switchover or failover, the
+            connections made through that name are closed so that connection
+            pools reconnect to the new instance. A period of 0 disables the
+            check. Has no effect without dns_allowed_targets.
+            Default: 30
+        dns_allowed_targets (Iterable[str] | None): Enables connecting through
+            a DNS name (such as an AlloyDB write endpoint whose TXT record
+            holds an instance URI) in addition to an instance URI, and limits
+            the instances that a DNS name may resolve to. Each target is a
+            project URI (projects/<PROJECT>), a cluster URI
+            (projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>), or an
+            instance URI
+            (projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>).
+            AlloyDB write endpoint TXT records name the project by its number
+            (e.g. projects/123456789/...), not its ID, and targets are
+            compared exactly, so they must also use the project number.
+            The server certificate of the instance is verified against the DNS
+            name. Instance URIs passed directly to connect are not restricted.
+            Raises ValueError if empty or if any target is malformed.
+            Default: None
     """
 
     def __init__(
@@ -140,7 +189,16 @@ class AsyncConnector(_TelemetryMixin):
         refresh_strategy: str | RefreshStrategy = RefreshStrategy.BACKGROUND,
         universe_domain: Optional[str] = None,
         enable_builtin_telemetry: bool = True,
+        resolver: Optional[type[DefaultResolver] | type[DnsResolver]] = None,
+        failover_period: float = 30,
+        dns_allowed_targets: Optional[Iterable[str]] = None,
     ) -> None:
+        if not failover_period >= 0:
+            raise ValueError(
+                "Arg `failover_period` must be a non-negative number of "
+                f"seconds, got {failover_period}."
+            )
+        self._resolver = _build_resolver(resolver, dns_allowed_targets)
         self._cache: dict[str, CacheTypes] = {}
         # initialize default params
         self._quota_project = quota_project
@@ -214,6 +272,9 @@ class AsyncConnector(_TelemetryMixin):
         except RuntimeError:
             pass
         self._client: Optional[AlloyDBClient] = None
+        self._dns_watcher = DnsWatcher(
+            self._resolver, failover_period, _terminate, _is_closed
+        )
         self._closed = False
         # built-in telemetry
         self._init_telemetry(
@@ -240,6 +301,11 @@ class AsyncConnector(_TelemetryMixin):
         Args:
             instance_uri (str): The instance URI of the AlloyDB instance.
                 ex. projects/<PROJECT>/locations/<REGION>/clusters/<CLUSTER>/instances/<INSTANCE>
+                If the AsyncConnector was created with dns_allowed_targets,
+                this may also be a DNS name (such as an AlloyDB write
+                endpoint) whose TXT record holds the URI of an allowed
+                instance. A DNS name that cannot be resolved to an allowed
+                instance raises DnsResolutionError.
             driver (str): A string representing the database driver to connect
                 with. Supported drivers are asyncpg.
             **kwargs: Pass in any database driver-specific arguments needed
@@ -267,6 +333,25 @@ class AsyncConnector(_TelemetryMixin):
 
         enable_iam_auth = kwargs.pop("enable_iam_auth", self._enable_iam_auth)
 
+        # Like the Go connector, dial latency includes the time taken to
+        # resolve a DNS name.
+        start_time = time.monotonic()
+        try:
+            target = await self._resolver.resolve(instance_uri)
+        except Exception as e:
+            logger.debug(f"['{instance_uri}']: Failed to resolve instance: {e}")
+            raise
+        if self._closed:
+            # The connector was closed while a DNS name was being looked up.
+            # Like the Go connector, the connect fails here: a connection info
+            # cache created now would start a refresh that nothing stops.
+            raise ClosedConnectorError(_CLOSED_WHILE_RESOLVING)
+        # the DNS name the instance was resolved from, if any
+        domain_name = target.domain_name
+        instance_uri = target.instance_uri
+        if domain_name:
+            logger.debug(f"['{instance_uri}']: Resolved domain name {domain_name}")
+
         mr = self._metric_recorder(instance_uri)
 
         attrs = TelemetryAttributes(
@@ -278,7 +363,6 @@ class AsyncConnector(_TelemetryMixin):
                 else REFRESH_AHEAD_TYPE
             ),
         )
-        start_time = time.monotonic()
 
         # use existing connection info if possible
         if attrs.cache_hit:
@@ -357,7 +441,22 @@ class AsyncConnector(_TelemetryMixin):
                 # info itself, e.g. a malformed certificate, not with the
                 # connection. The synchronous Connector classifies it the same
                 # way.
-                ctx = await conn_info.create_ssl_context()
+                #
+                # The private IP, public IP and PSC DNS name all appear in the
+                # server certificate as SANs, so the certificate is verified
+                # against the address being connected to. When connecting
+                # through a DNS name (e.g. a write endpoint), the certificate
+                # also carries that DNS name as a SAN, so it is verified
+                # against the DNS name instead.
+                #
+                # The name is passed only when connecting through a DNS name,
+                # so that a stand-in for ConnectionInfo that predates this
+                # argument keeps working for instance URIs.
+                ctx = (
+                    await conn_info.create_ssl_context(domain_name)
+                    if domain_name
+                    else await conn_info.create_ssl_context()
+                )
             except Exception:
                 attrs.dial_status = DIAL_CACHE_ERROR
                 await cache.force_refresh()
@@ -394,6 +493,8 @@ class AsyncConnector(_TelemetryMixin):
         # runs on both close() and terminate(). Listeners fire at most once, so
         # the open connection count is decremented exactly once per connection.
         conn.add_termination_listener(lambda _conn: mr.record_closed_connection(attrs))
+        if domain_name:
+            self._dns_watcher.add(domain_name, conn, instance_uri)
         return conn
 
     async def _remove_cached(self, instance_uri: str) -> None:
@@ -422,6 +523,11 @@ class AsyncConnector(_TelemetryMixin):
     async def close(self) -> None:
         """Helper function to cancel RefreshAheadCaches' tasks
         and close client."""
+        # Set before anything is awaited, so that a connect that is looking up
+        # a DNS name finds the connector closed when the lookup returns.
+        self._closed = True
+        # Stops checking DNS names. The connections made through them stay
+        # open.
+        await self._dns_watcher.stop()
         await asyncio.gather(*[cache.close() for cache in self._cache.values()])
         await self._shutdown_telemetry()
-        self._closed = True

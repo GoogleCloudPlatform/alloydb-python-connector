@@ -139,19 +139,29 @@ class InstrumentedSocket:
             pass
         return f
 
+    def record_closed_connection(self) -> None:
+        """Count this socket as a closed connection, if it was counted as an
+        open one.
+
+        Call it for a connection that is ended without closing this socket,
+        which is left to the driver that owns it. close() then records
+        nothing more.
+        """
+        with self._lock:
+            self._is_closed = True
+            record = self._armed
+            self._armed = False
+        if record:
+            try:
+                self._mr.record_closed_connection(self._attrs)
+            except Exception as e:
+                # Telemetry must never break teardown. Not retried, so a
+                # partial failure cannot decrement twice.
+                logger.debug(f"Failed to record a closed connection: {e}")
+
     def close(self) -> None:
         try:
-            with self._lock:
-                self._is_closed = True
-                record = self._armed
-                self._armed = False
-            if record:
-                try:
-                    self._mr.record_closed_connection(self._attrs)
-                except Exception as e:
-                    # Telemetry must never break teardown. Not retried, so a
-                    # partial failure cannot decrement twice.
-                    logger.debug(f"Failed to record a closed connection: {e}")
+            self.record_closed_connection()
         finally:
             self._sock.close()
 
